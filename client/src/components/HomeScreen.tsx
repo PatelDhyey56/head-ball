@@ -5,8 +5,11 @@ import {
   DEFAULT_TICK_RATE_HZ,
   ROOM_CODE_LENGTH,
   normalizeRoomCode,
+  type PlayerSlot,
   type RoomCreateConfig,
 } from '@headball/shared';
+import type { BotDifficulty } from '../game/LocalPracticeTransport.js';
+import { LegoRivalryPoster, PlayerLogo } from './PlayerLogo.js';
 import { QrScannerModal } from './QrScannerModal.js';
 
 export interface ClientRuntimeConfig {
@@ -22,6 +25,12 @@ interface HomeScreenProps {
   storedReconnectCode: string | null;
   clientConfig: ClientRuntimeConfig;
   onUpdateClientConfig: (patch: Partial<ClientRuntimeConfig>) => void;
+  onStartPractice: (
+    nickname: string,
+    playerSlot: PlayerSlot,
+    difficulty: BotDifficulty,
+    roomConfig?: RoomCreateConfig
+  ) => void;
   onCreateRoom: (nickname: string, roomConfig?: RoomCreateConfig) => void;
   onJoinRoom: (roomCode: string, nickname: string) => void;
   onDismissInvite: () => void;
@@ -37,6 +46,7 @@ export function HomeScreen({
   storedReconnectCode,
   clientConfig,
   onUpdateClientConfig,
+  onStartPractice,
   onCreateRoom,
   onJoinRoom,
   onDismissInvite,
@@ -50,6 +60,8 @@ export function HomeScreen({
   const [tickRateHz, setTickRateHz] = useState(DEFAULT_TICK_RATE_HZ);
   const [snapshotRateHz, setSnapshotRateHz] = useState(DEFAULT_SNAPSHOT_RATE_HZ);
   const [matchDurationMs, setMatchDurationMs] = useState(DEFAULT_MATCH_DURATION_MS);
+  const [practiceSlot, setPracticeSlot] = useState<PlayerSlot>(0);
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('medium');
 
   useEffect(() => {
     if (inviteRoomCode) {
@@ -81,10 +93,20 @@ export function HomeScreen({
     <div className="screen-center">
       <div className="card home-card">
         <div className="brand-header">
-          <span className="pill">1v1 AUTHORITATIVE MULTIPLAYER</span>
+          <span className="pill">LEGO EDITION • 1v1 MULTIPLAYER &amp; BOT</span>
           <h1>HEAD BALL ARENA</h1>
+          <LegoRivalryPoster />
+          <div className="rivalry-banner">
+            <span className="rivalry-side messi">
+              <PlayerLogo slot={0} size={24} /> LEGO MESSI #10
+            </span>
+            <span className="rivalry-vs">VS</span>
+            <span className="rivalry-side ronaldo">
+              LEGO RONALDO #7 <PlayerLogo slot={1} size={24} />
+            </span>
+          </div>
           <p className="subtitle">
-            Score more goals in {Math.round(matchDurationMs / 1000)} seconds. Big heads, crisp physics, real-time multiplayer.
+            Score more goals in {Math.round(matchDurationMs / 1000)} seconds as custom LEGO Messi &amp; LEGO Ronaldo.
           </p>
         </div>
 
@@ -150,6 +172,54 @@ export function HomeScreen({
         </div>
 
         <div className="home-actions-grid">
+          <div className="panel-box panel-practice">
+            <div>
+              <h2>Practice vs Bot</h2>
+              <p className="muted">Offline 1v1 training against an AI opponent with instant restart.</p>
+            </div>
+            <div className="home-config-grid">
+              <label className="config-field">
+                <span>Play As</span>
+                <select
+                  value={practiceSlot}
+                  onChange={(e) => setPracticeSlot(Number(e.target.value) as PlayerSlot)}
+                  disabled={busy}
+                >
+                  <option value={0}>Messi #10 (Blue)</option>
+                  <option value={1}>Ronaldo #7 (Red)</option>
+                </select>
+              </label>
+
+              <label className="config-field">
+                <span>Bot Level</span>
+                <select
+                  value={botDifficulty}
+                  onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
+                  disabled={busy}
+                >
+                  <option value="easy">Easy</option>
+                  <option value="medium">Medium</option>
+                  <option value="hard">Hard</option>
+                </select>
+              </label>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-full"
+              disabled={busy}
+              onClick={() =>
+                onStartPractice(nickname, practiceSlot, botDifficulty, {
+                  tickRateHz,
+                  snapshotRateHz: Math.min(snapshotRateHz, tickRateHz),
+                  matchDurationMs,
+                })
+              }
+              data-testid="start-practice-btn"
+            >
+              Play vs Bot
+            </button>
+          </div>
+
           <form onSubmit={handleCreate} className="panel-box">
             <div>
               <h2>Create Match</h2>
@@ -281,8 +351,8 @@ export function HomeScreen({
           <h3>Controls</h3>
           <div className="controls-list">
             <span><kbd>A</kbd> / <kbd>D</kbd> or <kbd>←</kbd> / <kbd>→</kbd> Move</span>
-            <span><kbd>W</kbd> / <kbd>↑</kbd> / <kbd>Space</kbd> Jump</span>
-            <span><kbd>K</kbd> Kick</span>
+            <span><kbd>W</kbd> / <kbd>↑</kbd> Jump</span>
+            <span><kbd>Space</kbd> / <kbd>K</kbd> Kick</span>
             <span><kbd>F3</kbd> Debug &amp; Config</span>
           </div>
           <p className="muted small-note">

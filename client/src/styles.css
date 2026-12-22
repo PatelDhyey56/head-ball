@@ -73,7 +73,7 @@ body,
 
 .home-card {
   width: 100%;
-  max-width: 680px;
+  max-width: 860px;
 }
 
 .lobby-card {
@@ -85,6 +85,75 @@ body,
   margin: 10px 0 6px;
   font-size: clamp(1.45rem, 4.5vw, 2rem);
   letter-spacing: 0.04em;
+}
+
+.rivalry-banner {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 4px 0 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+  font-weight: 800;
+}
+
+.rivalry-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rivalry-side.messi {
+  color: #7dd3fc;
+}
+
+.rivalry-side.ronaldo {
+  color: #fca5a5;
+}
+
+.rivalry-vs {
+  color: #fde047;
+  font-size: 0.76rem;
+}
+
+.player-logo-svg {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.lego-poster-wrap {
+  width: 100%;
+  max-width: 440px;
+  margin: 4px 0 10px;
+}
+
+.lego-poster-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 14px;
+  box-shadow: 0 10px 26px rgba(245, 158, 11, 0.28);
+}
+
+.slot-header-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-player-logo {
+  flex-shrink: 0;
+}
+
+.final-team-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
 }
 
 .subtitle {
@@ -160,6 +229,11 @@ input[type='text']:focus {
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
+}
+
+.panel-practice {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(14, 116, 144, 0.14);
 }
 
 .panel-box h2 {
@@ -795,6 +869,10 @@ kbd {
   z-index: 20;
 }
 
+.center-overlay:has(.modal-card) {
+  z-index: 35;
+}
+
 .center-overlay .modal-card {
   pointer-events: auto;
 }
@@ -917,6 +995,9 @@ kbd {
   gap: 12px;
   pointer-events: auto;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .touch-dpad {
@@ -939,6 +1020,9 @@ kbd {
   align-items: center;
   justify-content: center;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   cursor: pointer;
   transition: transform 0.06s ease, background 0.08s ease, border-color 0.08s ease;
 }
@@ -973,9 +1057,9 @@ kbd {
 /* Tablets */
 @media (min-width: 768px) and (max-width: 1180px) {
   .touch-btn {
-    width: 72px;
-    height: 72px;
-    font-size: 0.95rem;
+    width: 78px;
+    height: 78px;
+    font-size: 0.98rem;
   }
 }
 
@@ -1053,10 +1137,27 @@ kbd {
   }
 }
 
-/* Reserve space below pitch on portrait touch devices so buttons don't cover goals */
+/* Reserve space below pitch on portrait touch devices so larger buttons don't cover goals */
 @media (max-width: 768px) and (orientation: portrait) {
+  .touch-controls {
+    left: max(10px, env(safe-area-inset-left));
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  .touch-pad-left,
+  .touch-pad-right {
+    gap: 8px;
+  }
+
+  .touch-btn {
+    width: clamp(68px, 20.5vw, 92px);
+    height: clamp(68px, 20.5vw, 92px);
+    font-size: clamp(0.88rem, 3.2vw, 1.05rem);
+  }
+
   .stage-wrapper.has-touch .phaser-container {
-    bottom: calc(88px + env(safe-area-inset-bottom));
+    bottom: calc(clamp(96px, 24vw, 114px) + env(safe-area-inset-bottom));
   }
 }
 
@@ -1134,9 +1235,9 @@ kbd {
   }
 
   .touch-btn {
-    width: clamp(46px, 13vh, 56px);
-    height: clamp(46px, 13vh, 56px);
-    font-size: 0.74rem;
+    width: clamp(64px, 18vh, 78px);
+    height: clamp(64px, 18vh, 78px);
+    font-size: 0.92rem;
     background: rgba(15, 23, 42, 0.56);
   }
 }
@@ -1165,14 +1266,14 @@ kbd {
   }
 
   .touch-btn {
-    width: 54px;
-    height: 54px;
-    font-size: 0.78rem;
+    width: clamp(64px, 20vw, 76px);
+    height: clamp(64px, 20vw, 76px);
+    font-size: 0.88rem;
   }
 
   .touch-pad-left,
   .touch-pad-right {
-    gap: 8px;
+    gap: 6px;
   }
 }
 
@@ -1220,6 +1321,11 @@ kbd {
   font-size: 0.8rem;
 }
 
+.game-layout.force-landscape .hud-player-logo {
+  width: 18px;
+  height: 18px;
+}
+
 .game-layout.force-landscape .score-num {
   font-size: 0.96rem;
   min-width: 22px;
@@ -1246,8 +1352,8 @@ kbd {
 }
 
 .game-layout.force-landscape .touch-controls {
-  left: max(10px, env(safe-area-inset-top));
-  right: max(10px, env(safe-area-inset-bottom));
+  left: max(8px, env(safe-area-inset-top));
+  right: max(8px, env(safe-area-inset-bottom));
   bottom: 8px;
 }
 
@@ -1257,10 +1363,10 @@ kbd {
 }
 
 .game-layout.force-landscape .touch-btn {
-  width: clamp(46px, 14vw, 60px);
-  height: clamp(46px, 14vw, 60px);
-  font-size: 0.74rem;
-  background: rgba(15, 23, 42, 0.58);
+  width: clamp(64px, 19vw, 78px);
+  height: clamp(64px, 19vw, 78px);
+  font-size: 0.92rem;
+  background: rgba(15, 23, 42, 0.56);
 }
 
 .game-layout.force-landscape .modal-card {

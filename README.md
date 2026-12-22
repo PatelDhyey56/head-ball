@@ -38,9 +38,10 @@ This starts:
 ### Controls & Cross-Device Support
 
 - **Move:** `A` / `D` or `←` / `→`
-- **Jump:** `W` / `↑` / `Space`
-- **Kick:** `K` (or `J`)
-- **Debug Overlay (FPS, RTT, Tick, Snapshot Age, Reconcile Error + Dev Network Impairment):** `F3` or **Debug** button
+- **Jump:** `W` / `↑`
+- **Kick:** `Space`
+- **Debug & Tuning Overlay (FPS, Tick Rate, Snapshot Rate, RTT, Interp Delay + Dev Network Impairment):** `F3` or **Debug** button
+- **Practice Mode (Offline vs AI Bot):** Choose **Messi #10** or **Ronaldo #7** and **Easy / Medium / Hard** bot difficulty right on the Home screen.
 - **Mobile & Tablet Touch Controls:** Ergonomic multi-touch D-pad (supports thumb sliding) + `JUMP` / `KICK` buttons (auto-enabled on touch devices and small portrait screens, or toggled via the **Touch** HUD button).
 - **Small-Screen Horizontal Mode:** Portrait screens `<= 768px` wide automatically switch the match view into a full-screen horizontal layout (`Upright` / `Horiz` HUD toggle) with safe-area padding and fullscreen support (`Full` / `Exit`).
 

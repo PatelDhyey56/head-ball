@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   SNAPSHOT_INTERPOLATION_DELAY_MS,
+  type PlayerSlot,
   type RoomCreateConfig,
   type RoomStateSummary,
   type WorldSnapshot,
@@ -8,8 +9,10 @@ import {
 import { GameView, type RealtimeSink } from './components/GameView.js';
 import { HomeScreen, type ClientRuntimeConfig } from './components/HomeScreen.js';
 import { LobbyScreen } from './components/LobbyScreen.js';
+import { LocalPracticeTransport, type BotDifficulty } from './game/LocalPracticeTransport.js';
 import { SoundSynthesizer } from './game/SoundSynthesizer.js';
 import { ColyseusTransportAdapter } from './network/ColyseusAdapter.js';
+import type { GameTransport, TransportHandlers } from './network/TransportAdapter.js';
 import {
   clearRoomCodeFromUrl,
   loadSavedNickname,
@@ -30,8 +33,13 @@ function readEnvPositiveInt(raw: unknown): number | null {
 }
 
 export function App() {
-  const transport = useMemo(() => new ColyseusTransportAdapter(), []);
+  const colyseusTransport = useMemo(() => new ColyseusTransportAdapter(), []);
+  const practiceTransport = useMemo(() => new LocalPracticeTransport(), []);
   const sound = useMemo(() => new SoundSynthesizer(), []);
+
+  const [matchMode, setMatchMode] = useState<'online' | 'practice'>('online');
+  const activeTransport: GameTransport =
+    matchMode === 'practice' ? practiceTransport : colyseusTransport;
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<RoomStateSummary | null>(null);
@@ -47,7 +55,7 @@ export function App() {
   const [savedNickname, setSavedNickname] = useState<string>(() => loadSavedNickname('Striker'));
   const [inviteRoomCode, setInviteRoomCode] = useState<string | null>(() => readInitialRoomCodeFromUrl());
   const [storedReconnect, setStoredReconnect] = useState<{ roomCode: string } | null>(() =>
-    transport.hasStoredSession()
+    colyseusTransport.hasStoredSession()
   );
 
   const sessionIdRef = useRef<string | null>(null);
@@ -56,7 +64,7 @@ export function App() {
   const lastHudSigRef = useRef<string>('');
 
   useEffect(() => {
-    transport.setHandlers({
+    const handlers: TransportHandlers = {
       onStateChange: (nextState) => {
         setRoomState(nextState);
       },
@@ -85,23 +93,49 @@ export function App() {
         lastHudSigRef.current = '';
         setHudSnapshot(null);
         setHudRttMs(null);
-        setStoredReconnect(transport.hasStoredSession());
+        setStoredReconnect(colyseusTransport.hasStoredSession());
         if (reason !== 'Left room') {
           setError('Connection to match lost. You can reconnect if the grace window is active.');
         }
       },
-    });
-  }, [transport]);
+    };
+    colyseusTransport.setHandlers(handlers);
+    practiceTransport.setHandlers(handlers);
+  }, [colyseusTransport, practiceTransport]);
 
   // Measure RTT immediately on join and every 1000ms while connected
   useEffect(() => {
     if (!sessionId) return;
-    transport.sendPing(performance.now());
+    activeTransport.sendPing(performance.now());
     const interval = window.setInterval(() => {
-      transport.sendPing(performance.now());
+      activeTransport.sendPing(performance.now());
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [sessionId, transport]);
+  }, [sessionId, activeTransport]);
+
+  const handleStartPractice = (
+    nickname: string,
+    playerSlot: PlayerSlot,
+    difficulty: BotDifficulty,
+    roomConfig?: RoomCreateConfig
+  ) => {
+    setError(null);
+    sound.resetEventCache();
+    saveNickname(nickname);
+    setSavedNickname(loadSavedNickname('Striker'));
+    clearRoomCodeFromUrl();
+    setInviteRoomCode(null);
+    setMatchMode('practice');
+    const info = practiceTransport.startPractice({
+      nickname,
+      playerSlot,
+      difficulty,
+      matchDurationMs: roomConfig?.matchDurationMs,
+      tickRateHz: roomConfig?.tickRateHz,
+      snapshotRateHz: roomConfig?.snapshotRateHz,
+    });
+    setSessionId(info.sessionId);
+  };
 
   const handleCreateRoom = async (nickname: string, roomConfig?: RoomCreateConfig) => {
     setBusy(true);
@@ -111,8 +145,9 @@ export function App() {
     setSavedNickname(loadSavedNickname('Striker'));
     clearRoomCodeFromUrl();
     setInviteRoomCode(null);
+    setMatchMode('online');
     try {
-      const info = await transport.createRoom(nickname, roomConfig);
+      const info = await colyseusTransport.createRoom(nickname, roomConfig);
       setSessionId(info.sessionId);
       setStoredReconnect(null);
     } catch (err) {
@@ -130,8 +165,9 @@ export function App() {
     setSavedNickname(loadSavedNickname('Striker'));
     clearRoomCodeFromUrl();
     setInviteRoomCode(null);
+    setMatchMode('online');
     try {
-      const info = await transport.joinRoomByCode(code, nickname);
+      const info = await colyseusTransport.joinRoomByCode(code, nickname);
       setSessionId(info.sessionId);
       setStoredReconnect(null);
     } catch (err) {
@@ -144,8 +180,9 @@ export function App() {
   const handleReconnect = async () => {
     setBusy(true);
     setError(null);
+    setMatchMode('online');
     try {
-      const info = await transport.reconnectStoredSession();
+      const info = await colyseusTransport.reconnectStoredSession();
       if (!info) {
         setError('Previous match session expired or is no longer available.');
         setStoredReconnect(null);
@@ -161,13 +198,13 @@ export function App() {
   };
 
   const handleLeaveRoom = async () => {
-    await transport.leave(true);
+    await activeTransport.leave(true);
     setSessionId(null);
     setRoomState(null);
     lastHudSigRef.current = '';
     setHudSnapshot(null);
     setHudRttMs(null);
-    setStoredReconnect(null);
+    setStoredReconnect(colyseusTransport.hasStoredSession());
   };
 
   if (!sessionId || !roomState) {
@@ -180,6 +217,7 @@ export function App() {
         storedReconnectCode={storedReconnect?.roomCode ?? null}
         clientConfig={clientConfig}
         onUpdateClientConfig={(patch) => setClientConfig((prev) => ({ ...prev, ...patch }))}
+        onStartPractice={handleStartPractice}
         onCreateRoom={handleCreateRoom}
         onJoinRoom={handleJoinRoom}
         onDismissInvite={() => {
@@ -188,7 +226,7 @@ export function App() {
         }}
         onReconnect={handleReconnect}
         onDismissReconnect={() => {
-          transport.clearStoredSession();
+          colyseusTransport.clearStoredSession();
           setStoredReconnect(null);
         }}
       />
@@ -201,7 +239,7 @@ export function App() {
         roomState={roomState}
         localSessionId={sessionId}
         rttMs={hudRttMs}
-        onToggleReady={(ready) => transport.sendReady(ready)}
+        onToggleReady={(ready) => activeTransport.sendReady(ready)}
         onLeaveRoom={handleLeaveRoom}
       />
     );
@@ -209,7 +247,7 @@ export function App() {
 
   return (
     <GameView
-      transport={transport}
+      transport={activeTransport}
       sound={sound}
       roomState={roomState}
       localSessionId={sessionId}
@@ -218,7 +256,7 @@ export function App() {
       clientConfig={clientConfig}
       onUpdateClientConfig={(patch) => setClientConfig((prev) => ({ ...prev, ...patch }))}
       realtimeSinkRef={realtimeSinkRef}
-      onRequestRematch={(req) => transport.sendRematch(req)}
+      onRequestRematch={(req) => activeTransport.sendRematch(req)}
       onLeaveRoom={handleLeaveRoom}
     />
   );

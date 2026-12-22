@@ -23,6 +23,7 @@ import type { NetworkImpairmentConfig } from '../network/NetworkImpairment.js';
 import type { GameTransport } from '../network/TransportAdapter.js';
 import { DebugOverlay } from './DebugOverlay.js';
 import type { ClientRuntimeConfig } from './HomeScreen.js';
+import { PlayerLogo } from './PlayerLogo.js';
 import { TouchControls } from './TouchControls.js';
 
 export interface RealtimeSink {
@@ -63,6 +64,12 @@ function detectSmallPortrait(): boolean {
   return window.innerWidth <= 768 && window.innerHeight > window.innerWidth;
 }
 
+function detectTouchAutoShow(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (detectTouchPrimaryDevice() || detectSmallPortrait()) return true;
+  return window.innerHeight <= 540 && window.innerWidth <= 960;
+}
+
 export function GameView({
   transport,
   sound,
@@ -92,9 +99,8 @@ export function GameView({
   const [isSmallPortrait, setIsSmallPortrait] = useState(detectSmallPortrait);
   const [preferHorizontalOnSmall, setPreferHorizontalOnSmall] = useState(true);
   const forceLandscape = isSmallPortrait && preferHorizontalOnSmall;
-  const [showTouchControls, setShowTouchControls] = useState(
-    () => detectTouchPrimaryDevice() || detectSmallPortrait()
-  );
+  const touchManualOverrideRef = useRef(false);
+  const [showTouchControls, setShowTouchControls] = useState(detectTouchAutoShow);
   const [impairment, setImpairment] = useState<NetworkImpairmentConfig>(() =>
     transport.getImpairmentConfig()
   );
@@ -246,6 +252,9 @@ export function GameView({
   useEffect(() => {
     const syncLayout = () => {
       setIsSmallPortrait(detectSmallPortrait());
+      if (!touchManualOverrideRef.current && detectTouchAutoShow()) {
+        setShowTouchControls(true);
+      }
     };
     window.addEventListener('resize', syncLayout);
     window.addEventListener('orientationchange', syncLayout);
@@ -325,9 +334,9 @@ export function GameView({
 
   let endHeading = 'FULL TIME — DRAW!';
   if (roomState.winnerSlot === 0) {
-    endHeading = `${p0?.nickname || 'Blue'} Wins!`;
+    endHeading = `MESSI (${p0?.nickname || 'Blue'}) Wins!`;
   } else if (roomState.winnerSlot === 1) {
-    endHeading = `${p1?.nickname || 'Red'} Wins!`;
+    endHeading = `RONALDO (${p1?.nickname || 'Red'}) Wins!`;
   }
 
   return (
@@ -338,7 +347,11 @@ export function GameView({
           <button
             type="button"
             className={`btn btn-xs ${showTouchControls ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setShowTouchControls((v) => !v)}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              touchManualOverrideRef.current = true;
+              setShowTouchControls((v) => !v);
+            }}
             title={showTouchControls ? 'Hide Touch Controls' : 'Show Touch Controls'}
           >
             Touch
@@ -346,14 +359,20 @@ export function GameView({
           <button
             type="button"
             className={`btn btn-xs ${muted ? 'btn-danger' : 'btn-ghost'}`}
-            onClick={handleToggleMute}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleToggleMute();
+            }}
           >
             {muted ? 'Muted' : 'Sound'}
           </button>
           <button
             type="button"
             className={`btn btn-xs ${showDebug ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setShowDebug((v) => !v)}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setShowDebug((v) => !v);
+            }}
           >
             Debug
           </button>
@@ -361,7 +380,10 @@ export function GameView({
             <button
               type="button"
               className="btn btn-ghost btn-xs"
-              onClick={() => setPreferHorizontalOnSmall((v) => !v)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setPreferHorizontalOnSmall((v) => !v);
+              }}
               title="Toggle Horizontal / Portrait view"
             >
               {forceLandscape ? 'Upright' : 'Horiz'}
@@ -371,7 +393,10 @@ export function GameView({
             <button
               type="button"
               className="btn btn-ghost btn-xs"
-              onClick={handleToggleFullscreen}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void handleToggleFullscreen();
+              }}
               title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
             >
               {isFullscreen ? 'Exit' : 'Full'}
@@ -381,7 +406,8 @@ export function GameView({
 
         <div className="scoreboard" data-testid="scoreboard">
           <div className="team-score blue">
-            <span className="team-name">{p0?.nickname || 'Blue'}</span>
+            <PlayerLogo slot={0} size={22} className="hud-player-logo" />
+            <span className="team-name">{p0?.nickname || 'Messi'}</span>
             <span className="score-num" data-testid="score-0">{score0}</span>
           </div>
           <div className="match-clock" data-testid="match-timer">
@@ -389,7 +415,8 @@ export function GameView({
           </div>
           <div className="team-score red">
             <span className="score-num" data-testid="score-1">{score1}</span>
-            <span className="team-name">{p1?.nickname || 'Red'}</span>
+            <span className="team-name">{p1?.nickname || 'Ronaldo'}</span>
+            <PlayerLogo slot={1} size={22} className="hud-player-logo" />
           </div>
         </div>
 
@@ -415,8 +442,17 @@ export function GameView({
       </header>
 
       <div
-        className={`stage-wrapper ${showTouchControls ? 'has-touch' : ''}`}
+        className={`stage-wrapper ${showTouchControls && phase !== 'ENDED' && !pausedForDisconnect ? 'has-touch' : ''}`}
         onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={(e) => {
+          if (
+            e.target instanceof HTMLElement &&
+            e.target.closest('.debug-overlay, .modal-card') === null &&
+            document.activeElement instanceof HTMLElement
+          ) {
+            document.activeElement.blur();
+          }
+        }}
       >
         <div ref={containerRef} className="phaser-container" />
 
@@ -465,8 +501,15 @@ export function GameView({
               </span>
               <h2>{endHeading}</h2>
               <div className="final-score">
-                {p0?.nickname || 'Blue'} <strong>{score0}</strong> — <strong>{score1}</strong>{' '}
-                {p1?.nickname || 'Red'}
+                <span className="final-team-inline">
+                  <PlayerLogo slot={0} size={24} />
+                  {p0?.nickname || 'Messi'}
+                </span>{' '}
+                <strong>{score0}</strong> — <strong>{score1}</strong>{' '}
+                <span className="final-team-inline">
+                  {p1?.nickname || 'Ronaldo'}
+                  <PlayerLogo slot={1} size={24} />
+                </span>
               </div>
 
               <div className="modal-actions">
@@ -489,7 +532,9 @@ export function GameView({
           </div>
         )}
 
-        {showTouchControls && <TouchControls onChange={setTouchKey} rotated={forceLandscape} />}
+        {showTouchControls && phase !== 'ENDED' && !pausedForDisconnect && (
+          <TouchControls onChange={setTouchKey} rotated={forceLandscape} />
+        )}
       </div>
     </div>
   );

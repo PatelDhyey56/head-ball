@@ -147,5 +147,34 @@ export class SoundSynthesizer {
       osc.start(start);
       osc.stop(start + 0.26);
     });
+
+    // Stadium crowd roar swell behind the goal fanfare
+    const durationSec = 1.15;
+    const sampleCount = Math.floor(ctx.sampleRate * durationSec);
+    const noiseBuffer = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(750, base);
+    filter.frequency.linearRampToValueAtTime(1150, base + 0.4);
+    filter.frequency.linearRampToValueAtTime(620, base + durationSec);
+    filter.Q.value = 0.85;
+
+    const crowdGain = ctx.createGain();
+    crowdGain.gain.setValueAtTime(0.001, base);
+    crowdGain.gain.linearRampToValueAtTime(0.14, base + 0.16);
+    crowdGain.gain.exponentialRampToValueAtTime(0.001, base + durationSec);
+
+    noise.connect(filter);
+    filter.connect(crowdGain);
+    crowdGain.connect(ctx.destination);
+    noise.start(base);
+    noise.stop(base + durationSec);
   }
 }

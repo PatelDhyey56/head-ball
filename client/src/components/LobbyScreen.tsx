@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import type { RoomStateSummary } from '@headball/shared';
 import { buildRoomInviteUrl } from '../utils/qrInvite.js';
+import { PlayerLogo } from './PlayerLogo.js';
 
 interface LobbyScreenProps {
   roomState: RoomStateSummary;
@@ -72,12 +73,15 @@ export function LobbyScreen({
 
   const renderSlotCard = (slot: 0 | 1, player: typeof player0) => {
     const isLocal = player?.sessionId === localSessionId;
-    const teamLabel = slot === 0 ? 'BLUE TEAM (LEFT)' : 'RED TEAM (RIGHT)';
+    const teamLabel = slot === 0 ? 'BLUE • MESSI #10' : 'RED • RONALDO #7';
     const teamClass = slot === 0 ? 'slot-blue' : 'slot-red';
 
     return (
       <div className={`player-slot-card ${teamClass} ${player ? '' : 'slot-empty'}`}>
-        <div className="slot-team">{teamLabel}</div>
+        <div className="slot-header-row">
+          <PlayerLogo slot={slot} size={26} />
+          <div className="slot-team">{teamLabel}</div>
+        </div>
         {player ? (
           <>
             <div className="slot-name">

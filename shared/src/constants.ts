@@ -23,11 +23,11 @@ export const PLAYER_HEIGHT = 1.22; // Total collider height
 export const PLAYER_HALF_HEIGHT = PLAYER_HEIGHT / 2;
 export const PLAYER_MASS = 2.2;
 
-export const PLAYER_MAX_SPEED = 7.2;
-export const PLAYER_GROUND_ACCEL = 52.0;
-export const PLAYER_AIR_ACCEL = 32.0;
-export const PLAYER_GROUND_DECEL = 44.0;
-export const PLAYER_AIR_DECEL = 8.0;
+export const PLAYER_MAX_SPEED = 5.4;
+export const PLAYER_GROUND_ACCEL = 39.0;
+export const PLAYER_AIR_ACCEL = 24.0;
+export const PLAYER_GROUND_DECEL = 33.0;
+export const PLAYER_AIR_DECEL = 6.0;
 export const PLAYER_JUMP_SPEED = 11.5;
 
 // Player movement horizontal clamping inside pitch + goal mouths
@@ -40,11 +40,11 @@ export const PLAYER_SPAWN_Y = GROUND_Y - PLAYER_HALF_HEIGHT;
 // Ball geometry & physics
 export const BALL_RADIUS = 0.31;
 export const BALL_MASS = 0.42;
-export const BALL_RESTITUTION = 0.8;
+export const BALL_RESTITUTION = 0.76;
 export const BALL_FRICTION = 0.25;
-export const BALL_LINEAR_DAMPING = 0.14;
+export const BALL_LINEAR_DAMPING = 0.16;
 export const BALL_ANGULAR_DAMPING = 0.32;
-export const BALL_MAX_SPEED = 24.0;
+export const BALL_MAX_SPEED = 20.4;
 
 export const BALL_SPAWN_X = WORLD_WIDTH / 2;
 export const BALL_SPAWN_Y = 3.1;
@@ -54,9 +54,9 @@ export const GRAVITY = 27.0;
 
 // Kick mechanics
 export const KICK_RANGE = 1.42;
-export const KICK_IMPULSE_X = 6.2;
-export const KICK_IMPULSE_Y = -4.3;
-export const KICK_UPWARD_ASSIST = -1.1;
+export const KICK_IMPULSE_X = 5.27;
+export const KICK_IMPULSE_Y = -3.66;
+export const KICK_UPWARD_ASSIST = -0.94;
 export const KICK_COOLDOWN_MS = 380;
 export const KICK_ANIM_DURATION_MS = 180;
 
@@ -83,9 +83,9 @@ export const DEFAULT_RECONNECT_GRACE_SECONDS = 15;
 export const DEFAULT_WAITING_ROOM_TTL_MS = 600_000;
 
 // Input & sync bounds
-export const INPUT_TIMEOUT_MS = 250;
+export const INPUT_TIMEOUT_MS = 400;
 export const MAX_INPUT_HISTORY = 120;
-export const MAX_INPUT_LEAD_TICKS = 12;
+export const MAX_INPUT_LEAD_TICKS = 3;
 export const MAX_STATE_HISTORY = 32;
 export const MAX_SNAPSHOT_BUFFER = 32;
 export const SNAPSHOT_INTERPOLATION_DELAY_MS = 45;

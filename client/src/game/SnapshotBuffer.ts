@@ -17,6 +17,7 @@ import {
 } from '@headball/shared';
 
 interface BufferedSnapshot {
+  playoutPerfMs: number;
   receivedAtPerfMs: number;
   snapshot: WorldSnapshot;
 }
@@ -114,6 +115,7 @@ export class SnapshotBuffer {
       return false;
     }
 
+    let playoutPerfMs = nowPerfMs;
     if (this.lastReceivedPerfMs > 0 && this.buffer.length > 0) {
       const prev = this.buffer[this.buffer.length - 1];
       const arrivalDelta = nowPerfMs - prev.receivedAtPerfMs;
@@ -122,12 +124,24 @@ export class SnapshotBuffer {
         const instantJitter = Math.abs(arrivalDelta - serverDelta);
         this.arrivalJitterMs = lerp(this.arrivalJitterMs, Math.min(80, instantJitter), 0.14);
       }
+
+      // Maintain smooth server-paced playout timestamps so Wi-Fi TCP packet bunching never teleports the ball
+      const stepMs = clamp(serverDelta > 0 ? serverDelta : 33.33, 1, 250);
+      const expectedPlayout = prev.playoutPerfMs + stepMs;
+      const drift = nowPerfMs - expectedPlayout;
+      if (Math.abs(drift) > 220) {
+        playoutPerfMs = nowPerfMs;
+      } else {
+        const adjust = drift < 0 ? 0.18 : 0.04;
+        playoutPerfMs = Math.max(prev.playoutPerfMs + 1, expectedPlayout + drift * adjust);
+      }
     }
 
     this.lastAcceptedTick = snapshot.tick;
     this.lastReceivedPerfMs = nowPerfMs;
 
     this.buffer.push({
+      playoutPerfMs,
       receivedAtPerfMs: nowPerfMs,
       snapshot,
     });
@@ -145,6 +159,7 @@ export class SnapshotBuffer {
     this.arrivalJitterMs = 0;
     if (seedSnapshot) {
       this.buffer.push({
+        playoutPerfMs: nowPerfMs,
         receivedAtPerfMs: nowPerfMs,
         snapshot: seedSnapshot,
       });
@@ -193,14 +208,14 @@ export class SnapshotBuffer {
     this.effectiveDelayMs = adaptiveDelayMs;
     const targetRenderTime = nowPerfMs - adaptiveDelayMs;
 
-    // Find bracketing snapshots around targetRenderTime
+    // Find bracketing snapshots around targetRenderTime using de-jittered playout timestamps
     for (let i = 0; i < this.buffer.length - 1; i++) {
       const older = this.buffer[i];
       const newer = this.buffer[i + 1];
 
-      if (targetRenderTime >= older.receivedAtPerfMs && targetRenderTime <= newer.receivedAtPerfMs) {
-        const span = newer.receivedAtPerfMs - older.receivedAtPerfMs;
-        const alpha = span > 0 ? clamp((targetRenderTime - older.receivedAtPerfMs) / span, 0, 1) : 1;
+      if (targetRenderTime >= older.playoutPerfMs && targetRenderTime <= newer.playoutPerfMs) {
+        const span = newer.playoutPerfMs - older.playoutPerfMs;
+        const alpha = span > 0 ? clamp((targetRenderTime - older.playoutPerfMs) / span, 0, 1) : 1;
 
         return {
           ball: interpolateBall(older.snapshot.ball, newer.snapshot.ball, alpha),
@@ -214,8 +229,8 @@ export class SnapshotBuffer {
     }
 
     // If targetRenderTime is ahead of the newest snapshot, apply gravity-aware bounded extrapolation
-    if (targetRenderTime > latestEntry.receivedAtPerfMs) {
-      const extrapMs = Math.min(MAX_EXTRAPOLATION_MS, targetRenderTime - latestEntry.receivedAtPerfMs);
+    if (targetRenderTime > latestEntry.playoutPerfMs) {
+      const extrapMs = Math.min(MAX_EXTRAPOLATION_MS, targetRenderTime - latestEntry.playoutPerfMs);
       const dt = extrapMs / 1000;
       const latest = latestEntry.snapshot;
 

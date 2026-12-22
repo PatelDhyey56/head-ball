@@ -60,11 +60,12 @@ export function DebugOverlay({
           <span>Target Client FPS</span>
           <select
             value={clientConfig.targetFps ?? 'auto'}
-            onChange={(e) =>
+            onChange={(e) => {
               onUpdateClientConfig({
                 targetFps: e.target.value === 'auto' ? null : Number(e.target.value),
-              })
-            }
+              });
+              e.currentTarget.blur();
+            }}
           >
             <option value="auto">Auto (Display)</option>
             <option value={60}>60 FPS</option>
@@ -77,7 +78,10 @@ export function DebugOverlay({
           <span>Snapshot Rate (Server)</span>
           <select
             value={metrics.snapshotRateHz}
-            onChange={(e) => onUpdateSnapshotRate(Number(e.target.value))}
+            onChange={(e) => {
+              onUpdateSnapshotRate(Number(e.target.value));
+              e.currentTarget.blur();
+            }}
           >
             {snapshotChoices.map((rate) => (
               <option key={rate} value={rate}>
@@ -106,7 +110,10 @@ export function DebugOverlay({
             <input
               type="checkbox"
               checked={impairment.enabled}
-              onChange={(e) => onUpdateImpairment({ enabled: e.target.checked })}
+              onChange={(e) => {
+                onUpdateImpairment({ enabled: e.target.checked });
+                e.currentTarget.blur();
+              }}
             />
             <span>Dev Net Impairment</span>
           </label>

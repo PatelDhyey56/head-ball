@@ -177,12 +177,17 @@ export class MatchEngine {
     };
     entry.activeInput = cmd;
 
-    // Schedule into bounded tick window if targetTick is provided (spreads low-FPS batched inputs accurately)
+    // Schedule into bounded tick window if targetTick is provided; execute immediately on next tick
+    // unless next tick already has a command (preserves low-FPS batches without adding Wi-Fi jitter delay)
     if (validated.targetTick !== undefined && this.phase === 'PLAYING') {
-      const scheduledTick = Math.max(
-        this.tick + 1,
+      const nextTick = this.tick + 1;
+      let scheduledTick = Math.max(
+        nextTick,
         Math.min(this.tick + MAX_INPUT_LEAD_TICKS, validated.targetTick)
       );
+      if (scheduledTick > nextTick && !entry.tickInputs.has(nextTick)) {
+        scheduledTick = nextTick;
+      }
       const existing = entry.tickInputs.get(scheduledTick);
       entry.tickInputs.set(scheduledTick, {
         move: cmd.move,
@@ -190,7 +195,7 @@ export class MatchEngine {
         kick: (existing?.kick ?? false) || cmd.kick,
       });
       for (const tickKey of entry.tickInputs.keys()) {
-        if (tickKey <= this.tick) {
+        if (tickKey <= this.tick || tickKey > scheduledTick) {
           entry.tickInputs.delete(tickKey);
         }
       }
