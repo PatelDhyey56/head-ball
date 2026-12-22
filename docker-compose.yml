@@ -1,0 +1,13 @@
+services:
+  head-ball:
+    build: .
+    ports:
+      - "2567:2567"
+    environment:
+      - PORT=2567
+      - HOST=0.0.0.0
+      - TICK_RATE_HZ=60
+      - SNAPSHOT_RATE_HZ=30
+      - MATCH_DURATION_MS=90000
+      - RECONNECT_GRACE_SECONDS=15
+      - CLIENT_ORIGIN=*

@@ -1,0 +1,123 @@
+import http from 'node:http';
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cors from 'cors';
+import { Server } from '@colyseus/core';
+import { WebSocketTransport } from '@colyseus/ws-transport';
+import { HEAD_BALL_ROOM_NAME } from '@headball/shared';
+import { loadServerConfig, type ServerConfig } from './config.js';
+import { logger } from './logger.js';
+import { HeadBallRoom } from './rooms/HeadBallRoom.js';
+import { roomRegistry } from './rooms/roomRegistry.js';
+import { ensureRapierInitialized } from './simulation/PhysicsWorld.js';
+
+export interface StartedServer {
+  app: express.Express;
+  httpServer: http.Server;
+  gameServer: Server;
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function startHeadBallServer(
+  overrides: Partial<ServerConfig> = {}
+): Promise<StartedServer> {
+  const config = loadServerConfig(overrides);
+  await ensureRapierInitialized();
+
+  const app = express();
+  app.use(
+    cors({
+      origin: config.clientOrigin === '*' ? true : config.clientOrigin,
+      credentials: true,
+    })
+  );
+  app.use(express.json());
+
+  app.get('/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      activeRooms: roomRegistry.size(),
+      tickRateHz: config.tickRateHz,
+      snapshotRateHz: config.snapshotRateHz,
+    });
+  });
+
+  app.get('/api/rooms/:code', (req, res) => {
+    const resolved = roomRegistry.resolve(req.params.code);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({
+        code: resolved.code,
+        message: resolved.message,
+      });
+      return;
+    }
+
+    res.json({
+      roomId: resolved.entry.roomId,
+      roomCode: resolved.entry.roomCode,
+    });
+  });
+
+  // Serve built client static files in production if present
+  const clientDistDir = path.resolve(
+    fileURLToPath(new URL('../../client/dist', import.meta.url))
+  );
+  if (existsSync(clientDistDir)) {
+    app.use(express.static(clientDistDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path === '/health') {
+        next();
+        return;
+      }
+      res.sendFile(path.join(clientDistDir, 'index.html'));
+    });
+  }
+
+  const httpServer = http.createServer(app);
+  const gameServer = new Server({
+    transport: new WebSocketTransport({
+      server: httpServer,
+    }),
+  });
+
+  gameServer.define(HEAD_BALL_ROOM_NAME, HeadBallRoom, {
+    configOverrides: config,
+  });
+
+  await new Promise<void>((resolve) => {
+    httpServer.listen(config.port, config.host, () => resolve());
+  });
+
+  const addr = httpServer.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
+
+  logger.info('Server', 'Head Ball multiplayer server listening', {
+    host: config.host,
+    port: actualPort,
+  });
+
+  return {
+    app,
+    httpServer,
+    gameServer,
+    port: actualPort,
+    close: async () => {
+      await gameServer.gracefullyShutdown(false);
+    },
+  };
+}
+
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  startHeadBallServer().catch((err) => {
+    logger.error('Server', 'Fatal startup error', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
+  });
+}
