@@ -310,8 +310,16 @@ export class PhysicsWorld {
   step(inputs: [PhysicsInputCommand, PhysicsInputCommand], checkGoals: boolean): PhysicsStepOutput {
     const jumpedSlots: PlayerSlot[] = [];
     const kickedSlots: Array<{ slot: PlayerSlot; power: number }> = [];
+    const ballPosSnapshot = this.ballBody.translation();
+    const pendingKicks: Array<{
+      slot: PlayerSlot;
+      facing: -1 | 1;
+      impulseX: number;
+      impulseY: number;
+      power: number;
+    }> = [];
 
-    // 1. Update player kinematics and apply target velocities to Rapier bodies
+    // 1. Update player kinematics and evaluate kicks symmetrically against the same pre-step ball state
     for (const slot of [0, 1] as const) {
       const player = this.players[slot];
       const pos = player.body.translation();
@@ -336,14 +344,41 @@ export class PhysicsWorld {
       }
 
       if (stepRes.kicked) {
-        const ballPos = this.ballBody.translation();
-        const kick = computeKickImpulse(pos.x, pos.y, stepRes.state.facing, ballPos.x, ballPos.y);
+        const kick = computeKickImpulse(
+          pos.x,
+          pos.y,
+          stepRes.state.facing,
+          ballPosSnapshot.x,
+          ballPosSnapshot.y
+        );
         if (kick.inRange) {
-          this.ballBody.applyImpulse({ x: kick.impulseX, y: kick.impulseY }, true);
-          this.ballBody.applyTorqueImpulse(stepRes.state.facing * 0.45, true);
-          kickedSlots.push({ slot, power: Number(kick.power.toFixed(2)) });
+          pendingKicks.push({
+            slot,
+            facing: stepRes.state.facing,
+            impulseX: kick.impulseX,
+            impulseY: kick.impulseY,
+            power: kick.power,
+          });
         }
       }
+    }
+
+    // Apply kick impulses deterministically (simultaneous kicks combine cleanly without slot-order bias)
+    if (pendingKicks.length === 1) {
+      const k = pendingKicks[0];
+      this.ballBody.applyImpulse({ x: k.impulseX, y: k.impulseY }, true);
+      this.ballBody.applyTorqueImpulse(k.facing * 0.45, true);
+      kickedSlots.push({ slot: k.slot, power: Number(k.power.toFixed(2)) });
+    } else if (pendingKicks.length === 2) {
+      const [k0, k1] = pendingKicks;
+      const combinedX = k0.impulseX + k1.impulseX;
+      const combinedY = Math.min(k0.impulseY, k1.impulseY);
+      this.ballBody.applyImpulse({ x: combinedX, y: combinedY }, true);
+      this.ballBody.applyTorqueImpulse((k0.facing + k1.facing) * 0.45, true);
+      kickedSlots.push(
+        { slot: k0.slot, power: Number(k0.power.toFixed(2)) },
+        { slot: k1.slot, power: Number(k1.power.toFixed(2)) }
+      );
     }
 
     // 2. Step Rapier 2D physics world

@@ -1,6 +1,8 @@
 import { Client, type Room } from 'colyseus.js';
 import {
   CLIENT_MESSAGES,
+  DEFAULT_SNAPSHOT_RATE_HZ,
+  DEFAULT_TICK_RATE_HZ,
   ERROR_CODES,
   HEAD_BALL_ROOM_NAME,
   SERVER_MESSAGES,
@@ -12,6 +14,7 @@ import {
   type PlayerMeta,
   type PongMessage,
   type ResolveRoomResponse,
+  type RoomCreateConfig,
   type RoomStateSummary,
   type ServerEvent,
   type WorldSnapshot,
@@ -30,34 +33,55 @@ interface StoredReconnectSession {
   savedAt: number;
 }
 
-function resolveEndpoints(): { httpUrl: string; wsUrl: string } {
-  const envHttp = import.meta.env.VITE_SERVER_URL as string | undefined;
-  const envWs = import.meta.env.VITE_WS_URL as string | undefined;
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '[::1]' || normalized === '::1';
+}
 
-  if (envHttp) {
-    const cleanHttp = envHttp.replace(/\/+$/, '');
+function tryGetHostname(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function resolveEndpoints(): { httpUrl: string; wsUrl: string } {
+  const envHttp = (import.meta.env.VITE_SERVER_URL as string | undefined)?.trim();
+  const envWs = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+  const { protocol, hostname, host, port, origin } = window.location;
+  const pageIsLoopback = isLoopbackHost(hostname);
+
+  // Ignore loopback env overrides (e.g. localhost) when the app is accessed from a hosted domain or LAN IP
+  const envHttpHost = envHttp ? tryGetHostname(envHttp) : null;
+  const usableEnvHttp = envHttp && (!envHttpHost || !isLoopbackHost(envHttpHost) || pageIsLoopback) ? envHttp : '';
+
+  const envWsHost = envWs ? tryGetHostname(envWs) : null;
+  const usableEnvWs = envWs && (!envWsHost || !isLoopbackHost(envWsHost) || pageIsLoopback) ? envWs : '';
+
+  if (usableEnvHttp) {
+    const cleanHttp = usableEnvHttp.replace(/\/+$/, '');
     const wsFromHttp = cleanHttp.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:');
     return {
       httpUrl: cleanHttp,
-      wsUrl: (envWs || wsFromHttp).replace(/\/+$/, ''),
-    };
-  }
-
-  const { protocol, hostname, port, origin } = window.location;
-  // In Vite dev mode (port 5173), point directly to backend port 2567 on the current host (works for localhost & LAN)
-  if (import.meta.env.DEV || port === '5173') {
-    const targetHttp = `${protocol}//${hostname}:2567`;
-    const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
-    return {
-      httpUrl: targetHttp,
-      wsUrl: `${wsProto}//${hostname}:2567`,
+      wsUrl: (usableEnvWs || wsFromHttp).replace(/\/+$/, ''),
     };
   }
 
   const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
+
+  // In HTTP dev/preview mode on ports 5173/4173, route directly to backend port 2567 on the active host
+  if ((import.meta.env.DEV || port === '5173' || port === '4173') && protocol === 'http:') {
+    return {
+      httpUrl: `${protocol}//${hostname}:2567`,
+      wsUrl: `${wsProto}//${hostname}:2567`,
+    };
+  }
+
+  // Hosted / HTTPS / single-server production: use the current origin & host automatically
   return {
     httpUrl: origin,
-    wsUrl: `${wsProto}//${window.location.host}`,
+    wsUrl: usableEnvWs ? usableEnvWs.replace(/\/+$/, '') : `${wsProto}//${host}`,
   };
 }
 
@@ -90,6 +114,8 @@ function toRoomSummary(rawState: Record<string, unknown>): RoomStateSummary {
     winnerSlot: (Number(rawState.winnerSlot ?? -1) as 0 | 1 | -1),
     endReason: (rawState.endReason as RoomStateSummary['endReason']) ?? 'NONE',
     pausedForDisconnect: Boolean(rawState.pausedForDisconnect),
+    tickRateHz: Number(rawState.tickRateHz ?? DEFAULT_TICK_RATE_HZ),
+    snapshotRateHz: Number(rawState.snapshotRateHz ?? DEFAULT_SNAPSHOT_RATE_HZ),
     players,
   };
 }
@@ -157,12 +183,15 @@ export class ColyseusTransportAdapter implements GameTransport {
     }
   }
 
-  async createRoom(nickname: string): Promise<RoomSessionInfo> {
+  async createRoom(nickname: string, config?: RoomCreateConfig): Promise<RoomSessionInfo> {
     const safeName = sanitizeNickname(nickname);
     this.intentionalLeave = false;
 
     const room = await this.client.create(HEAD_BALL_ROOM_NAME, {
       nickname: safeName,
+      ...(config?.tickRateHz !== undefined ? { tickRateHz: config.tickRateHz } : {}),
+      ...(config?.snapshotRateHz !== undefined ? { snapshotRateHz: config.snapshotRateHz } : {}),
+      ...(config?.matchDurationMs !== undefined ? { matchDurationMs: config.matchDurationMs } : {}),
     });
     return this.attachRoom(room);
   }
@@ -321,6 +350,14 @@ export class ColyseusTransportAdapter implements GameTransport {
 
   sendPing(clientTime: number): void {
     this.room?.send(CLIENT_MESSAGES.PING, { clientTime });
+  }
+
+  sendResync(): void {
+    this.room?.send(CLIENT_MESSAGES.RESYNC);
+  }
+
+  sendConfig(config: { snapshotRateHz?: number }): void {
+    this.room?.send(CLIENT_MESSAGES.CONFIG, config);
   }
 
   async leave(consented: boolean = true): Promise<void> {

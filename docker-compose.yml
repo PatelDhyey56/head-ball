@@ -1,13 +1,20 @@
 services:
   head-ball:
     build: .
+    restart: unless-stopped
     ports:
-      - "2567:2567"
+      - "${PORT:-2567}:${PORT:-2567}"
     environment:
-      - PORT=2567
+      - NODE_ENV=production
+      - PORT=${PORT:-2567}
       - HOST=0.0.0.0
       - TICK_RATE_HZ=60
       - SNAPSHOT_RATE_HZ=30
       - MATCH_DURATION_MS=90000
       - RECONNECT_GRACE_SECONDS=15
-      - CLIENT_ORIGIN=*
+      - CLIENT_ORIGIN=${CLIENT_ORIGIN:-*}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 2567) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

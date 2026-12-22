@@ -4,6 +4,7 @@ import {
   BALL_SPAWN_X,
   BALL_SPAWN_Y,
   CROSSBAR_RADIUS,
+  DEFAULT_SNAPSHOT_RATE_HZ,
   DEFAULT_TICK_RATE_HZ,
   GOAL_TOP_Y,
   GROUND_Y,
@@ -20,17 +21,24 @@ import {
   type MoveDirection,
   type PlayerMeta,
   type PlayerSlot,
+  type PongMessage,
   type ServerEvent,
   type WorldSnapshot,
 } from '@headball/shared';
 import type { GameTransport } from '../network/TransportAdapter.js';
+import { ClockSync } from './ClockSync.js';
 import { InputPredictor } from './InputPredictor.js';
 import { SnapshotBuffer, getRemoteSlot } from './SnapshotBuffer.js';
 import type { SoundSynthesizer } from './SoundSynthesizer.js';
 
 export interface DebugMetrics {
   fps: number;
+  targetFps: number | null;
+  tickRateHz: number;
+  snapshotRateHz: number;
   rttMs: number;
+  jitterMs: number;
+  interpDelayMs: number;
   serverTick: number;
   snapshotAgeMs: number;
   reconciliationError: number;
@@ -50,6 +58,10 @@ export interface SceneBridge {
   transport: GameTransport;
   sound: SoundSynthesizer;
   localSlot: PlayerSlot;
+  tickRateHz?: number;
+  snapshotRateHz?: number;
+  targetFps?: number | null;
+  interpDelayMs?: number;
   playersMeta: PlayerMeta[];
   onDebugMetrics: (metrics: DebugMetrics) => void;
 }
@@ -66,15 +78,24 @@ interface PlayerVisual {
 
 const LOGICAL_WIDTH = WORLD_WIDTH * PIXELS_PER_METER; // 1280
 const LOGICAL_HEIGHT = WORLD_HEIGHT * PIXELS_PER_METER; // 720
-const FIXED_STEP_MS = 1000 / DEFAULT_TICK_RATE_HZ;
 
 export class HeadBallScene extends Phaser.Scene {
   private bridge?: SceneBridge;
   private pendingMeta: { slot: PlayerSlot; playersMeta: PlayerMeta[] } | null = null;
   private predictor = new InputPredictor(0);
   private snapshotBuffer = new SnapshotBuffer();
+  private clockSync = new ClockSync();
 
   private localSlot: PlayerSlot = 0;
+  private tickRateHz = DEFAULT_TICK_RATE_HZ;
+  private snapshotRateHz = DEFAULT_SNAPSHOT_RATE_HZ;
+  private fixedStepMs = 1000 / DEFAULT_TICK_RATE_HZ;
+  private targetFps: number | null = null;
+  private renderThrottleAccumMs = 0;
+  private renderedFramesWindowCount = 0;
+  private renderedFpsWindowStartMs = 0;
+  private measuredRenderFps = 60;
+
   private currentPhase: MatchPhase = 'WAITING';
   private pausedForDisconnect = false;
   private lastSnapshot: WorldSnapshot | null = null;
@@ -82,6 +103,13 @@ export class HeadBallScene extends Phaser.Scene {
   private inputAccumulatorMs = 0;
   private lastDebugEmitMs = 0;
   private currentRttMs = 0;
+  private prevGrounded: [boolean, boolean] = [true, true];
+  private prevDustEmpty = true;
+  private prevTrailEmpty = true;
+  private ballTrail: Array<{ x: number; y: number; alpha: number }> = [];
+  private ballTrailG!: Phaser.GameObjects.Graphics;
+  private dustParticles: Array<{ x: number; y: number; vx: number; vy: number; alpha: number; r: number }> = [];
+  private dustG!: Phaser.GameObjects.Graphics;
 
   // Input states
   private keysDown = new Set<string>();
@@ -114,12 +142,50 @@ export class HeadBallScene extends Phaser.Scene {
     } else {
       this.localSlot = data.bridge.localSlot;
     }
+    if (data.bridge.tickRateHz) {
+      this.setTickRateHz(data.bridge.tickRateHz);
+    }
+    if (data.bridge.snapshotRateHz) {
+      this.snapshotRateHz = data.bridge.snapshotRateHz;
+    }
+    if (data.bridge.targetFps !== undefined) {
+      this.setTargetFps(data.bridge.targetFps);
+    }
+    if (data.bridge.interpDelayMs !== undefined) {
+      this.snapshotBuffer.setBaseDelayMs(data.bridge.interpDelayMs);
+    }
     this.predictor.reset(this.localSlot);
     this.snapshotBuffer.reset();
+    this.clockSync.reset();
+  }
+
+  setTickRateHz(hz: number): void {
+    if (!Number.isFinite(hz) || hz <= 0) return;
+    this.tickRateHz = Math.round(hz);
+    this.fixedStepMs = 1000 / this.tickRateHz;
+    this.predictor.setTickRateHz(this.tickRateHz);
+    this.clockSync.setTickRateHz(this.tickRateHz);
+  }
+
+  setSnapshotRateHz(hz: number): void {
+    if (Number.isFinite(hz) && hz > 0) {
+      this.snapshotRateHz = Math.round(hz);
+    }
+  }
+
+  setTargetFps(fps: number | null): void {
+    this.targetFps = fps && fps > 0 ? Math.round(fps) : null;
+    this.renderThrottleAccumMs = 0;
+  }
+
+  setInterpDelayMs(delayMs: number): void {
+    this.snapshotBuffer.setBaseDelayMs(delayMs);
   }
 
   create(): void {
     this.drawStadiumAndPitch();
+    this.ballTrailG = this.add.graphics().setDepth(8);
+    this.dustG = this.add.graphics().setDepth(8);
     this.createBallVisual();
     this.playerVisuals = [
       this.createPlayerVisual(0, this.getNickname(0)),
@@ -134,16 +200,43 @@ export class HeadBallScene extends Phaser.Scene {
 
   update(_time: number, delta: number): void {
     const nowPerf = performance.now();
-    const clampedDelta = Math.min(delta, 100);
+    let effectiveDelta = delta;
+
+    // Optional target FPS cap for testing low-FPS gameplay (e.g. 15 / 30 FPS) while keeping simulation real-time
+    if (this.targetFps !== null) {
+      this.renderThrottleAccumMs += delta;
+      const frameBudgetMs = 1000 / this.targetFps;
+      if (this.renderThrottleAccumMs + 0.5 < frameBudgetMs) {
+        return;
+      }
+      effectiveDelta = this.renderThrottleAccumMs;
+      this.renderThrottleAccumMs = 0;
+    }
+
+    if (this.renderedFpsWindowStartMs === 0) {
+      this.renderedFpsWindowStartMs = nowPerf;
+    }
+    this.renderedFramesWindowCount += 1;
+    const fpsWindowElapsed = nowPerf - this.renderedFpsWindowStartMs;
+    if (fpsWindowElapsed >= 500) {
+      this.measuredRenderFps = Math.round((this.renderedFramesWindowCount * 1000) / fpsWindowElapsed);
+      this.renderedFramesWindowCount = 0;
+      this.renderedFpsWindowStartMs = nowPerf;
+    }
+
+    const clampedDelta = Math.min(effectiveDelta, 120);
     const dtSeconds = clampedDelta / 1000;
 
     const canControl = this.currentPhase === 'PLAYING' && !this.pausedForDisconnect;
+    const remoteSlot = getRemoteSlot(this.localSlot);
+    const baseTargetTick = this.clockSync.estimateServerTick(nowPerf);
 
-    // Fixed 60 Hz simulation input & local prediction loop (0.5ms phase tolerance prevents skipped 60Hz display frames)
+    // Fixed-step simulation input & local prediction loop (supports down to ~10-15 FPS without slowing down)
     this.inputAccumulatorMs += clampedDelta;
     let steps = 0;
-    while (this.inputAccumulatorMs + 0.5 >= FIXED_STEP_MS && steps < 4) {
-      this.inputAccumulatorMs -= FIXED_STEP_MS;
+    while (this.inputAccumulatorMs + 0.5 >= this.fixedStepMs && steps < 8) {
+      this.inputAccumulatorMs -= this.fixedStepMs;
+      const targetTick = baseTargetTick !== undefined ? baseTargetTick + steps : undefined;
       steps += 1;
 
       const move = this.computeMoveDirection();
@@ -154,7 +247,7 @@ export class HeadBallScene extends Phaser.Scene {
       this.latchedKickTap = false;
 
       if (canControl && this.bridge) {
-        const msg = this.predictor.stepLocalInput({ move, jump, kick }, nowPerf, true);
+        const msg = this.predictor.stepLocalInput({ move, jump, kick }, nowPerf, true, targetTick);
         if (msg) {
           this.bridge.transport.sendInput(msg);
         }
@@ -165,47 +258,78 @@ export class HeadBallScene extends Phaser.Scene {
 
     // Sample interpolated world state at display refresh rate
     const sampled = this.snapshotBuffer.sample(nowPerf);
-    const remoteSlot = getRemoteSlot(this.localSlot);
+
+    // Update ball first so player eye tracking points directly at the rendered ball
+    const ball = sampled.ball;
+    const bx = ball.x * PIXELS_PER_METER;
+    const by = ball.y * PIXELS_PER_METER;
+    this.ballContainer.setPosition(bx, by);
+    this.ballContainer.setRotation(ball.angle);
 
     // Update local player visual from predictor (when playing) or snapshot (when waiting/countdown/paused)
     const localSnap = sampled.players[this.localSlot];
     if (this.currentPhase === 'PLAYING' && !this.pausedForDisconnect) {
       const predicted = this.predictor.getRenderState();
+      this.checkDustTrigger(this.localSlot, predicted.x, predicted.grounded);
       this.applyPlayerVisual(
         this.localSlot,
         predicted.x,
         predicted.y,
+        predicted.vx,
         predicted.facing,
-        predicted.kickAnimMs
+        predicted.kickAnimMs,
+        bx,
+        by
       );
     } else if (localSnap) {
+      this.checkDustTrigger(this.localSlot, localSnap.x, localSnap.grounded);
       this.applyPlayerVisual(
         this.localSlot,
         localSnap.x,
         localSnap.y,
+        localSnap.vx,
         localSnap.facing,
-        localSnap.kickAnimMs
+        localSnap.kickAnimMs,
+        bx,
+        by
       );
     }
 
     // Update remote player visual from interpolated snapshot buffer
     const remoteSnap = sampled.players[remoteSlot];
     if (remoteSnap) {
+      this.checkDustTrigger(remoteSlot, remoteSnap.x, remoteSnap.grounded);
       this.applyPlayerVisual(
         remoteSlot,
         remoteSnap.x,
         remoteSnap.y,
+        remoteSnap.vx,
         remoteSnap.facing,
-        remoteSnap.kickAnimMs
+        remoteSnap.kickAnimMs,
+        bx,
+        by
       );
     }
 
-    // Update ball visual from interpolated snapshot buffer
-    const ball = sampled.ball;
-    const bx = ball.x * PIXELS_PER_METER;
-    const by = ball.y * PIXELS_PER_METER;
-    this.ballContainer.setPosition(bx, by);
-    this.ballContainer.setRotation(ball.angle);
+    // Fast-shot motion trail & turf dust FX (shed automatically on low FPS < 25)
+    const currentFps =
+      this.targetFps !== null ? this.measuredRenderFps : Math.round(this.game.loop.actualFps || 60);
+    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+    if (currentFps >= 25) {
+      this.updateBallTrail(bx, by, ballSpeed, dtSeconds);
+      this.updateDustParticles(dtSeconds);
+    } else {
+      if (!this.prevTrailEmpty) {
+        this.ballTrail = [];
+        this.ballTrailG.clear();
+        this.prevTrailEmpty = true;
+      }
+      if (!this.prevDustEmpty) {
+        this.dustParticles = [];
+        this.dustG.clear();
+        this.prevDustEmpty = true;
+      }
+    }
 
     const groundPx = GROUND_Y * PIXELS_PER_METER;
     const heightAboveGround = Math.max(0, groundPx - (by + BALL_RADIUS * PIXELS_PER_METER));
@@ -223,8 +347,13 @@ export class HeadBallScene extends Phaser.Scene {
     if (this.bridge && nowPerf - this.lastDebugEmitMs >= 100) {
       this.lastDebugEmitMs = nowPerf;
       this.bridge.onDebugMetrics({
-        fps: Math.round(this.game.loop.actualFps || 60),
+        fps: this.targetFps !== null ? this.measuredRenderFps : Math.round(this.game.loop.actualFps || 60),
+        targetFps: this.targetFps,
+        tickRateHz: this.tickRateHz,
+        snapshotRateHz: this.snapshotRateHz,
         rttMs: this.currentRttMs,
+        jitterMs: this.clockSync.getJitterMs(),
+        interpDelayMs: this.snapshotBuffer.getEffectiveDelayMs(),
         serverTick: this.lastSnapshot?.tick ?? 0,
         snapshotAgeMs: this.snapshotBuffer.getSnapshotAgeMs(nowPerf),
         reconciliationError: Number(this.predictor.getReconciliationError().toFixed(3)),
@@ -239,6 +368,7 @@ export class HeadBallScene extends Phaser.Scene {
     const nowPerf = performance.now();
     const prevPhase = this.currentPhase;
     const prevPaused = this.pausedForDisconnect;
+    const prevTick = this.lastSnapshot?.tick ?? 0;
 
     const accepted = this.snapshotBuffer.push(snapshot, nowPerf);
     if (!accepted) return;
@@ -246,11 +376,13 @@ export class HeadBallScene extends Phaser.Scene {
     this.lastSnapshot = snapshot;
     this.currentPhase = snapshot.phase;
     this.pausedForDisconnect = snapshot.pausedForDisconnect;
+    this.clockSync.onSnapshotTick(snapshot.tick, nowPerf);
 
     const phaseReset =
       (prevPhase !== 'PLAYING' && snapshot.phase === 'PLAYING') ||
       (prevPhase === 'GOAL_PAUSE' && snapshot.phase === 'PLAYING') ||
-      (prevPaused && !snapshot.pausedForDisconnect);
+      (prevPaused && !snapshot.pausedForDisconnect) ||
+      (prevTick > 0 && snapshot.tick - prevTick > 30);
 
     if (phaseReset) {
       this.snapshotBuffer.reset(snapshot, nowPerf);
@@ -287,6 +419,10 @@ export class HeadBallScene extends Phaser.Scene {
     } else if (event.type === 'GOAL_SCORED') {
       this.spawnGoalBurst(event.scoringSlot);
     }
+  }
+
+  onPong(pong: PongMessage): void {
+    this.currentRttMs = this.clockSync.onPong(pong, performance.now());
   }
 
   onRttSample(rttMs: number): void {
@@ -633,15 +769,29 @@ export class HeadBallScene extends Phaser.Scene {
     slot: PlayerSlot,
     worldX: number,
     worldY: number,
+    vx: number,
     facing: -1 | 1,
-    kickAnimMs: number
+    kickAnimMs: number,
+    ballPx: number,
+    ballPy: number
   ): void {
     const visual = this.playerVisuals[slot];
     const px = worldX * PIXELS_PER_METER;
     const py = worldY * PIXELS_PER_METER;
 
     visual.container.setPosition(px, py);
+    // Subtle sprint lean toward movement velocity
+    visual.container.setRotation(Math.max(-0.11, Math.min(0.11, vx * 0.015)));
     visual.headGroup.setScale(facing, 1);
+
+    // Track ball with pupils relative to facing head space
+    const dx = (ballPx - px) * facing;
+    const dy = ballPy - (py - 16);
+    const angle = Math.atan2(dy, dx);
+    const pupilOffsetX = Math.cos(angle) * 2.1;
+    const pupilOffsetY = Math.sin(angle) * 2.1;
+    visual.eyeLeft.setPosition(4 + pupilOffsetX, -2 + pupilOffsetY);
+    visual.eyeRight.setPosition(17 + pupilOffsetX, -2 + pupilOffsetY);
 
     // Kick animation arc
     const kickProgress = kickAnimMs > 0 ? Math.sin((kickAnimMs / 180) * Math.PI) : 0;
@@ -656,6 +806,81 @@ export class HeadBallScene extends Phaser.Scene {
     visual.shadow.setPosition(px, groundPx + 4);
     visual.shadow.setScale(scale, scale * 0.45);
     visual.shadow.setAlpha(0.32 * scale);
+  }
+
+  private checkDustTrigger(slot: PlayerSlot, worldX: number, grounded: boolean): void {
+    const wasGrounded = this.prevGrounded[slot];
+    if (wasGrounded !== grounded) {
+      this.prevGrounded[slot] = grounded;
+      const px = worldX * PIXELS_PER_METER;
+      const groundPx = GROUND_Y * PIXELS_PER_METER;
+      for (let i = 0; i < 4; i++) {
+        this.dustParticles.push({
+          x: px + (Math.random() - 0.5) * 24,
+          y: groundPx - 2,
+          vx: (Math.random() - 0.5) * 90,
+          vy: -18 - Math.random() * 40,
+          alpha: 0.55,
+          r: 3 + Math.random() * 3,
+        });
+      }
+      if (this.dustParticles.length > 28) {
+        this.dustParticles.splice(0, this.dustParticles.length - 28);
+      }
+    }
+  }
+
+  private updateBallTrail(bx: number, by: number, speedMps: number, dtSeconds: number): void {
+    if (speedMps > 10.5 && this.currentPhase === 'PLAYING') {
+      this.ballTrail.push({ x: bx, y: by, alpha: Math.min(0.45, (speedMps - 9) * 0.03) });
+      if (this.ballTrail.length > 8) {
+        this.ballTrail.shift();
+      }
+    }
+    if (this.ballTrail.length === 0) {
+      if (!this.prevTrailEmpty) {
+        this.ballTrailG.clear();
+        this.prevTrailEmpty = true;
+      }
+      return;
+    }
+    this.prevTrailEmpty = false;
+    this.ballTrailG.clear();
+    for (let i = this.ballTrail.length - 1; i >= 0; i--) {
+      const node = this.ballTrail[i];
+      node.alpha -= dtSeconds * 2.2;
+      if (node.alpha <= 0) {
+        this.ballTrail.splice(i, 1);
+      } else {
+        const radius = BALL_RADIUS * PIXELS_PER_METER * (0.45 + 0.4 * (i / Math.max(1, this.ballTrail.length)));
+        this.ballTrailG.fillStyle(0xfef08a, node.alpha);
+        this.ballTrailG.fillCircle(node.x, node.y, radius);
+      }
+    }
+  }
+
+  private updateDustParticles(dtSeconds: number): void {
+    if (this.dustParticles.length === 0) {
+      if (!this.prevDustEmpty) {
+        this.dustG.clear();
+        this.prevDustEmpty = true;
+      }
+      return;
+    }
+    this.prevDustEmpty = false;
+    this.dustG.clear();
+    for (let i = this.dustParticles.length - 1; i >= 0; i--) {
+      const p = this.dustParticles[i];
+      p.x += p.vx * dtSeconds;
+      p.y += p.vy * dtSeconds;
+      p.alpha -= dtSeconds * 1.8;
+      if (p.alpha <= 0) {
+        this.dustParticles.splice(i, 1);
+      } else {
+        this.dustG.fillStyle(0xd1fae5, p.alpha);
+        this.dustG.fillCircle(p.x, p.y, p.r);
+      }
+    }
   }
 
   private spawnGoalBurst(scoringSlot: PlayerSlot): void {

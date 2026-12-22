@@ -107,4 +107,97 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
 
     engine.destroy();
   });
+
+  it('queues rapid back-to-back inputs so fast jump/kick taps between ticks are never lost', () => {
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    expect(engine.phase).toBe('PLAYING');
+
+    // Player sends jump=true followed immediately by jump=false before next server tick runs
+    engine.acceptInput(0, { seq: 1, move: 0, jump: true, kick: false, clientTime: nowMs }, nowMs);
+    engine.acceptInput(0, { seq: 2, move: 0, jump: false, kick: false, clientTime: nowMs + 4 }, nowMs + 4);
+
+    const tick1 = engine.stepTick(nowMs + 16.67);
+    expect(tick1.events.some((e) => e.type === 'PLAYER_JUMPED' && e.slot === 0)).toBe(true);
+
+    engine.destroy();
+  });
+
+  it('spreads tick-targeted low-FPS input batches cleanly across ticks, deduplicates seq, and resolves simultaneous kicks deterministically', () => {
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    expect(engine.phase).toBe('PLAYING');
+
+    const startTick = engine.tick;
+    // Low-FPS client sends batched inputs targeting consecutive ticks
+    expect(
+      engine.acceptInput(
+        0,
+        { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs, targetTick: startTick + 1 },
+        nowMs
+      )
+    ).toBe(true);
+    expect(
+      engine.acceptInput(
+        0,
+        { seq: 2, move: 1, jump: true, kick: false, clientTime: nowMs, targetTick: startTick + 2 },
+        nowMs
+      )
+    ).toBe(true);
+    // Duplicate seq must be rejected
+    expect(
+      engine.acceptInput(
+        0,
+        { seq: 2, move: 1, jump: true, kick: false, clientTime: nowMs, targetTick: startTick + 2 },
+        nowMs
+      )
+    ).toBe(false);
+
+    const t1 = engine.stepTick(nowMs + 16.67);
+    expect(t1.events.some((e) => e.type === 'PLAYER_JUMPED')).toBe(false);
+
+    const t2 = engine.stepTick(nowMs + 33.34);
+    expect(t2.events.some((e) => e.type === 'PLAYER_JUMPED' && e.slot === 0)).toBe(true);
+
+    // Simultaneous kick by both players equidistant from ball -> both register cleanly & net horizontal impulse cancels symmetrically
+    engine.physics.setPlayerState(0, 7.2, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setPlayerState(1, 8.8, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(8.0, PLAYER_SPAWN_Y + 0.1, 0, 0);
+    engine.acceptInput(0, { seq: 3, move: 1, jump: false, kick: true, clientTime: nowMs + 40 }, nowMs + 40);
+    engine.acceptInput(1, { seq: 1, move: -1, jump: false, kick: true, clientTime: nowMs + 40 }, nowMs + 40);
+
+    const simKick = engine.stepTick(nowMs + 50);
+    const kickEvents = simKick.events.filter((e) => e.type === 'BALL_KICKED');
+    expect(kickEvents).toHaveLength(2);
+    expect(Math.abs(engine.physics.getBallState().vx)).toBeLessThan(0.25);
+    expect(engine.getHistoryLength()).toBeGreaterThan(0);
+
+    engine.destroy();
+  });
 });

@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import Phaser from 'phaser';
 import {
+  DEFAULT_SNAPSHOT_RATE_HZ,
+  DEFAULT_TICK_RATE_HZ,
   PIXELS_PER_METER,
+  SNAPSHOT_INTERPOLATION_DELAY_MS,
   WORLD_HEIGHT,
   WORLD_WIDTH,
   type PlayerSlot,
+  type PongMessage,
   type RoomStateSummary,
   type ServerEvent,
   type WorldSnapshot,
@@ -18,16 +22,25 @@ import type { SoundSynthesizer } from '../game/SoundSynthesizer.js';
 import type { NetworkImpairmentConfig } from '../network/NetworkImpairment.js';
 import type { GameTransport } from '../network/TransportAdapter.js';
 import { DebugOverlay } from './DebugOverlay.js';
+import type { ClientRuntimeConfig } from './HomeScreen.js';
 import { TouchControls } from './TouchControls.js';
+
+export interface RealtimeSink {
+  onSnapshot: (snapshot: WorldSnapshot) => void;
+  onEvent: (event: ServerEvent) => void;
+  onPong: (pong: PongMessage) => void;
+}
 
 interface GameViewProps {
   transport: GameTransport;
   sound: SoundSynthesizer;
   roomState: RoomStateSummary;
   localSessionId: string;
-  latestSnapshot: WorldSnapshot | null;
-  latestEvent: ServerEvent | null;
-  rttMs: number;
+  hudSnapshot: WorldSnapshot | null;
+  hudRttMs: number | null;
+  clientConfig: ClientRuntimeConfig;
+  onUpdateClientConfig: (patch: Partial<ClientRuntimeConfig>) => void;
+  realtimeSinkRef: MutableRefObject<RealtimeSink | null>;
   onRequestRematch: (request: boolean) => void;
   onLeaveRoom: () => void;
 }
@@ -45,14 +58,21 @@ function detectTouchPrimaryDevice(): boolean {
   return 'ontouchstart' in window && navigator.maxTouchPoints > 0 && window.innerWidth <= 1024;
 }
 
+function detectSmallPortrait(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth <= 768 && window.innerHeight > window.innerWidth;
+}
+
 export function GameView({
   transport,
   sound,
   roomState,
   localSessionId,
-  latestSnapshot,
-  latestEvent,
-  rttMs,
+  hudSnapshot,
+  hudRttMs,
+  clientConfig,
+  onUpdateClientConfig,
+  realtimeSinkRef,
   onRequestRematch,
   onLeaveRoom,
 }: GameViewProps) {
@@ -62,18 +82,30 @@ export function GameView({
   const gameRef = useRef<Phaser.Game | null>(null);
 
   const [showDebug, setShowDebug] = useState(false);
+  const showDebugRef = useRef(false);
+  showDebugRef.current = showDebug;
   const [muted, setMuted] = useState(sound.isMuted());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenSupported] = useState(
     () => typeof document !== 'undefined' && Boolean(document.fullscreenEnabled)
   );
-  const [showTouchControls, setShowTouchControls] = useState(detectTouchPrimaryDevice);
+  const [isSmallPortrait, setIsSmallPortrait] = useState(detectSmallPortrait);
+  const [preferHorizontalOnSmall, setPreferHorizontalOnSmall] = useState(true);
+  const forceLandscape = isSmallPortrait && preferHorizontalOnSmall;
+  const [showTouchControls, setShowTouchControls] = useState(
+    () => detectTouchPrimaryDevice() || detectSmallPortrait()
+  );
   const [impairment, setImpairment] = useState<NetworkImpairmentConfig>(() =>
     transport.getImpairmentConfig()
   );
   const [debugMetrics, setDebugMetrics] = useState<DebugMetrics>({
     fps: 60,
+    targetFps: clientConfig.targetFps,
+    tickRateHz: roomState.tickRateHz || DEFAULT_TICK_RATE_HZ,
+    snapshotRateHz: roomState.snapshotRateHz || DEFAULT_SNAPSHOT_RATE_HZ,
     rttMs: 0,
+    jitterMs: 0,
+    interpDelayMs: clientConfig.interpDelayMs || SNAPSHOT_INTERPOLATION_DELAY_MS,
     serverTick: 0,
     snapshotAgeMs: 0,
     reconciliationError: 0,
@@ -99,9 +131,12 @@ export function GameView({
       width: WORLD_WIDTH * PIXELS_PER_METER,
       height: WORLD_HEIGHT * PIXELS_PER_METER,
       backgroundColor: '#0b132b',
+      render: {
+        antialias: true,
+        powerPreference: 'high-performance',
+      },
       scale: {
-        mode: Phaser.Scale.FIT,
-        autoCenter: Phaser.Scale.CENTER_BOTH,
+        mode: Phaser.Scale.NONE,
       },
       scene: [],
     });
@@ -111,32 +146,47 @@ export function GameView({
         transport,
         sound,
         localSlot,
+        tickRateHz: roomState.tickRateHz,
+        snapshotRateHz: roomState.snapshotRateHz,
+        targetFps: clientConfig.targetFps,
+        interpDelayMs: clientConfig.interpDelayMs,
         playersMeta: roomState.players,
-        onDebugMetrics: (metrics: DebugMetrics) => setDebugMetrics(metrics),
+        onDebugMetrics: (metrics: DebugMetrics) => {
+          if (showDebugRef.current) {
+            setDebugMetrics(metrics);
+          }
+        },
       },
     });
 
     gameRef.current = game;
 
-    const refreshScale = () => {
-      gameRef.current?.scale.refresh();
+    const fitCanvas = () => {
+      const el = containerRef.current;
+      const canvas = gameRef.current?.canvas;
+      if (!el || !canvas) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      const aspect = WORLD_WIDTH / WORLD_HEIGHT;
+      const fitW = Math.min(w, h * aspect);
+      const fitH = fitW / aspect;
+      canvas.style.width = `${Math.floor(fitW)}px`;
+      canvas.style.height = `${Math.floor(fitH)}px`;
     };
+
+    fitCanvas();
+    window.requestAnimationFrame(fitCanvas);
 
     const resizeObserver =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
-            refreshScale();
+            fitCanvas();
           })
         : null;
     resizeObserver?.observe(parent);
 
-    const onOrientationChange = () => {
-      window.setTimeout(refreshScale, 120);
-    };
-    window.addEventListener('orientationchange', onOrientationChange);
-
     return () => {
-      window.removeEventListener('orientationchange', onOrientationChange);
       resizeObserver?.disconnect();
       sceneRef.current = null;
       game.destroy(true);
@@ -145,29 +195,40 @@ export function GameView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync player metadata updates
+  // Sync player metadata & room tick/snapshot configuration updates
   useEffect(() => {
     sceneRef.current?.updatePlayersMeta(localSlot, roomState.players);
-  }, [localSlot, roomState.players]);
+    sceneRef.current?.setTickRateHz(roomState.tickRateHz);
+    sceneRef.current?.setSnapshotRateHz(roomState.snapshotRateHz);
+  }, [localSlot, roomState.players, roomState.tickRateHz, roomState.snapshotRateHz]);
 
-  // Forward incoming snapshots to Phaser scene
+  // Sync runtime client FPS & interpolation delay updates
   useEffect(() => {
-    if (latestSnapshot) {
-      sceneRef.current?.onSnapshot(latestSnapshot);
+    sceneRef.current?.setTargetFps(clientConfig.targetFps);
+    sceneRef.current?.setInterpDelayMs(clientConfig.interpDelayMs);
+  }, [clientConfig.targetFps, clientConfig.interpDelayMs]);
+
+  // Wire high-frequency snapshots, events, and RTT directly into Phaser without React re-renders
+  useEffect(() => {
+    realtimeSinkRef.current = {
+      onSnapshot: (snapshot) => {
+        sceneRef.current?.onSnapshot(snapshot);
+      },
+      onEvent: (event) => {
+        sceneRef.current?.onServerEvent(event);
+      },
+      onPong: (pong) => {
+        sceneRef.current?.onPong(pong);
+      },
+    };
+    if (hudSnapshot) {
+      sceneRef.current?.onSnapshot(hudSnapshot);
     }
-  }, [latestSnapshot]);
-
-  // Forward incoming server events to Phaser scene
-  useEffect(() => {
-    if (latestEvent) {
-      sceneRef.current?.onServerEvent(latestEvent);
-    }
-  }, [latestEvent]);
-
-  // Forward RTT samples
-  useEffect(() => {
-    sceneRef.current?.onRttSample(rttMs);
-  }, [rttMs]);
+    return () => {
+      realtimeSinkRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [realtimeSinkRef]);
 
   // Toggle debug overlay with F3
   useEffect(() => {
@@ -181,11 +242,23 @@ export function GameView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Sync fullscreen status and refresh Phaser canvas scale
+  // Track small-screen portrait mode so game renders horizontally automatically
+  useEffect(() => {
+    const syncLayout = () => {
+      setIsSmallPortrait(detectSmallPortrait());
+    };
+    window.addEventListener('resize', syncLayout);
+    window.addEventListener('orientationchange', syncLayout);
+    return () => {
+      window.removeEventListener('resize', syncLayout);
+      window.removeEventListener('orientationchange', syncLayout);
+    };
+  }, []);
+
+  // Sync fullscreen status
   useEffect(() => {
     const onFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
-      window.setTimeout(() => gameRef.current?.scale.refresh(), 60);
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -202,9 +275,23 @@ export function GameView({
     if (!target || !fullscreenSupported) return;
     try {
       if (document.fullscreenElement) {
+        try {
+          (screen.orientation as ScreenOrientation & { unlock?: () => void })?.unlock?.();
+        } catch {
+          // Ignore unsupported orientation unlock
+        }
         await document.exitFullscreen();
       } else {
         await target.requestFullscreen();
+        if (window.innerWidth <= 900) {
+          try {
+            await (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> })?.lock?.(
+              'landscape'
+            );
+          } catch {
+            // CSS force-landscape handles orientation when OS lock is unsupported
+          }
+        }
       }
     } catch {
       // Ignore fullscreen denial on restricted browsers
@@ -222,16 +309,16 @@ export function GameView({
 
   const p0 = roomState.players.find((p) => p.slot === 0);
   const p1 = roomState.players.find((p) => p.slot === 1);
-  const score0 = latestSnapshot?.scores[0] ?? p0?.score ?? 0;
-  const score1 = latestSnapshot?.scores[1] ?? p1?.score ?? 0;
-  const timeRemainingMs = latestSnapshot?.timeRemainingMs ?? roomState.timeRemainingMs;
-  const phase = latestSnapshot?.phase ?? roomState.phase;
+  const score0 = hudSnapshot?.scores[0] ?? p0?.score ?? 0;
+  const score1 = hudSnapshot?.scores[1] ?? p1?.score ?? 0;
+  const timeRemainingMs = hudSnapshot?.timeRemainingMs ?? roomState.timeRemainingMs;
+  const phase = hudSnapshot?.phase ?? roomState.phase;
   const countdownSeconds =
-    latestSnapshot && latestSnapshot.countdownMs > 0
-      ? Math.ceil(latestSnapshot.countdownMs / 1000)
+    hudSnapshot && hudSnapshot.countdownMs > 0
+      ? Math.ceil(hudSnapshot.countdownMs / 1000)
       : roomState.countdownSeconds;
   const pausedForDisconnect =
-    latestSnapshot?.pausedForDisconnect ?? roomState.pausedForDisconnect;
+    hudSnapshot?.pausedForDisconnect ?? roomState.pausedForDisconnect;
 
   const rematchCount = roomState.players.filter((p) => p.rematchRequested).length;
   const bothConnected = roomState.players.length === 2 && roomState.players.every((p) => p.connected);
@@ -244,27 +331,42 @@ export function GameView({
   }
 
   return (
-    <div ref={layoutRef} className="game-layout">
+    <div ref={layoutRef} className={`game-layout ${forceLandscape ? 'force-landscape' : ''}`}>
       <header className="hud-bar">
         <div className="hud-left-actions">
           <span className="room-chip">ROOM {roomState.roomCode}</span>
           <button
             type="button"
-            className="btn btn-ghost btn-xs"
+            className={`btn btn-xs ${showTouchControls ? 'btn-primary' : 'btn-ghost'}`}
             onClick={() => setShowTouchControls((v) => !v)}
+            title={showTouchControls ? 'Hide Touch Controls' : 'Show Touch Controls'}
           >
-            {showTouchControls ? 'Hide Touch' : 'Touch'}
-          </button>
-          <button type="button" className="btn btn-ghost btn-xs" onClick={handleToggleMute}>
-            {muted ? 'Unmute' : 'Sound'}
+            Touch
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-xs"
+            className={`btn btn-xs ${muted ? 'btn-danger' : 'btn-ghost'}`}
+            onClick={handleToggleMute}
+          >
+            {muted ? 'Muted' : 'Sound'}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-xs ${showDebug ? 'btn-primary' : 'btn-ghost'}`}
             onClick={() => setShowDebug((v) => !v)}
           >
             Debug
           </button>
+          {isSmallPortrait && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setPreferHorizontalOnSmall((v) => !v)}
+              title="Toggle Horizontal / Portrait view"
+            >
+              {forceLandscape ? 'Upright' : 'Horiz'}
+            </button>
+          )}
           {fullscreenSupported && (
             <button
               type="button"
@@ -272,7 +374,7 @@ export function GameView({
               onClick={handleToggleFullscreen}
               title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
             >
-              {isFullscreen ? 'Exit Full' : 'Full'}
+              {isFullscreen ? 'Exit' : 'Full'}
             </button>
           )}
         </div>
@@ -292,6 +394,20 @@ export function GameView({
         </div>
 
         <div className="hud-right-actions">
+          <span
+            className={`ping-pill ${
+              hudRttMs !== null && hudRttMs > 220
+                ? 'ping-poor'
+                : hudRttMs !== null && hudRttMs > 110
+                  ? 'ping-warn'
+                  : 'ping-good'
+            }`}
+            data-testid="ping-indicator"
+            title="Live connection latency (RTT)"
+          >
+            <span className="ping-dot" aria-hidden="true" />
+            PING {hudRttMs !== null ? `${hudRttMs}ms` : '--'}
+          </span>
           <button type="button" className="btn btn-danger btn-xs" onClick={onLeaveRoom}>
             Leave
           </button>
@@ -307,7 +423,10 @@ export function GameView({
         {showDebug && (
           <DebugOverlay
             metrics={debugMetrics}
+            clientConfig={clientConfig}
             impairment={impairment}
+            onUpdateClientConfig={onUpdateClientConfig}
+            onUpdateSnapshotRate={(rate) => transport.sendConfig({ snapshotRateHz: rate })}
             onUpdateImpairment={handleUpdateImpairment}
           />
         )}
@@ -370,7 +489,7 @@ export function GameView({
           </div>
         )}
 
-        {showTouchControls && <TouchControls onChange={setTouchKey} />}
+        {showTouchControls && <TouchControls onChange={setTouchKey} rotated={forceLandscape} />}
       </div>
     </div>
   );

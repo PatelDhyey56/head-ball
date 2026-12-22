@@ -5,8 +5,8 @@ A real-time, server-authoritative 2D 1v1 Head Ball football game built with **Ty
 ## Architecture
 
 - **`shared/` (`@headball/shared`)**: Protocol types, physics/arena constants, unambiguous 6-character room code utilities, input validation, and shared deterministic player kinematics (`stepPlayerKinematics`) used by both the authoritative server and client-side prediction.
-- **`server/` (`@headball/server`)**: Express + Colyseus WebSocket server running an isolated Rapier 2D world per match at a fixed **60 Hz** simulation tick with bounded catch-up, **30 Hz** configurable snapshot broadcasting, goal sensor detection, reconnect grace window, and room code lifecycle management.
-- **`client/` (`@headball/client`)**: React + Vite UI shell (Home, Lobby, HUD, Touch Controls, Debug Overlay, Dev Network Impairment Simulator) paired with a Phaser 3 renderer, input predictor/reconciler, snapshot interpolation buffer, and deduplicated Web Audio synthesizer.
+- **`server/` (`@headball/server`)**: Express + Colyseus WebSocket server running an isolated Rapier 2D world per match at a fixed **60 Hz** simulation tick with bounded catch-up, **30 Hz** tick-aligned snapshot broadcasting, latched jump/kick edge handling, goal sensor detection, reconnect grace window, and room code lifecycle management.
+- **`client/` (`@headball/client`)**: Responsive React + Vite UI shell (Home, Lobby with QR Invite, QR Scanner Modal, Horizontal Small-Screen Match Mode, HUD, Multi-Touch Controls, Debug Overlay, Dev Network Impairment Simulator) paired with a Phaser 3 renderer, local input prediction + reconciliation, snapshot interpolation buffer, and Web Audio synthesizer.
 
 ## Prerequisites
 
@@ -25,21 +25,24 @@ This starts:
 - Colyseus + HTTP server on `http://localhost:2567`
 - Vite dev client on `http://localhost:5173`
 
-### Playing with Two Browser Tabs (Localhost)
+### Playing with Two Browser Tabs or Devices
 
-1. Open `http://localhost:5173` in **Tab 1**. Enter a nickname and click **Create Room**.
-2. Copy the 6-character room code displayed in the Lobby.
-3. Open `http://localhost:5173` in **Tab 2** (session tokens are isolated per tab via `sessionStorage`).
-4. Paste the 6-character room code in **Join Match** and click **Join Room**.
-5. Click **Ready Up** in both tabs. After the 3-second countdown, play!
+1. Open the app in **Tab / Device 1**, enter a nickname, and click **Create Room**.
+2. Share the **QR code**, **Invite Link** (`Copy Link`), or 6-character **Room Code** displayed in the Lobby.
+3. On **Tab / Device 2**, join via any of:
+   - Scanning the Lobby QR code with your phone camera (opens `/?room=<CODE>` with a one-tap **Join Now** invite banner),
+   - Clicking **Scan QR Code** in **Join Match** (live camera scanner or **Upload QR Image** fallback), or
+   - Entering the 6-character room code manually and clicking **Join Room**.
+4. Click **Ready Up** in both clients. After the 3-second countdown, play!
 
-### Controls
+### Controls & Cross-Device Support
 
 - **Move:** `A` / `D` or `←` / `→`
 - **Jump:** `W` / `↑` / `Space`
 - **Kick:** `K` (or `J`)
 - **Debug Overlay (FPS, RTT, Tick, Snapshot Age, Reconcile Error + Dev Network Impairment):** `F3` or **Debug** button
-- **Mobile:** On-screen Left / Right / Jump / Kick touch buttons (auto-enabled on touch devices or toggled via the **Touch** HUD button)
+- **Mobile & Tablet Touch Controls:** Ergonomic multi-touch D-pad (supports thumb sliding) + `JUMP` / `KICK` buttons (auto-enabled on touch devices and small portrait screens, or toggled via the **Touch** HUD button).
+- **Small-Screen Horizontal Mode:** Portrait screens `<= 768px` wide automatically switch the match view into a full-screen horizontal layout (`Upright` / `Horiz` HUD toggle) with safe-area padding and fullscreen support (`Full` / `Exit`).
 
 ## LAN Play (Two Devices on the Same Wi-Fi)
 
@@ -56,22 +59,22 @@ This starts:
 ## Testing, Typechecking & Load Test
 
 ```bash
+# Build shared, server, and client production bundles
+npm run build
+
 # Typecheck all workspaces
 npm run typecheck
 
 # Run unit + Colyseus multiplayer integration tests
 npm test
 
-# Build shared, server, and client production bundles
-npm run build
-
 # Run multi-room load test (default: 10 rooms / 20 concurrent clients)
 npm run loadtest
 ```
 
-## Production Deployment & WebSocket Proxy Notes
+## Production Deployment & Hosting (No `localhost` Required)
 
-Build and run the single production server (serves both Colyseus WebSockets and `client/dist`):
+Build and run the single production server (serves both Colyseus WebSockets, API routes, and `client/dist` on one port):
 
 ```bash
 npm run build
@@ -84,7 +87,12 @@ Or via Docker:
 docker compose up --build
 ```
 
-When deploying behind **Nginx** or **Caddy**, ensure WebSocket upgrade headers are forwarded to port `2567` with sufficient read timeouts:
+### Environment & Origin Resolution
+
+- **Single-server hosting (recommended):** Leave `VITE_SERVER_URL` and `VITE_WS_URL` unset (empty), and set `CLIENT_ORIGIN=*` (or your domain, e.g. `https://headball.example.com`). The client automatically resolves `http(s)` and `ws(s)` endpoints from `window.location.origin` and `window.location.host` (and ignores any leftover `localhost` env values when accessed from a non-loopback host).
+- **Split frontend/backend hosting:** Set `VITE_SERVER_URL=https://api.example.com` (and optionally `VITE_WS_URL=wss://api.example.com`) when building the client, and set `CLIENT_ORIGIN=https://game.example.com` (comma-separated for multiple origins) on the server.
+
+When deploying behind **Nginx** or **Caddy**, ensure WebSocket upgrade and proxy headers are forwarded to the server port (`2567` by default):
 
 ```nginx
 location / {
@@ -93,6 +101,8 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_read_timeout 120s;
 }
 ```

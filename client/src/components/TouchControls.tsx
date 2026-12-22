@@ -3,6 +3,7 @@ import type { TouchControlState } from '../game/HeadBallScene.js';
 
 interface TouchControlsProps {
   onChange: (patch: Partial<TouchControlState>) => void;
+  rotated?: boolean;
 }
 
 type DirectionInput = 'left' | 'right' | null;
@@ -12,7 +13,7 @@ type DirectionInput = 'left' | 'right' | null;
  * Tracks individual pointer IDs so sliding across the D-pad or pressing
  * Move + Jump + Kick simultaneously never leaves stuck inputs.
  */
-export function TouchControls({ onChange }: TouchControlsProps) {
+export function TouchControls({ onChange, rotated = false }: TouchControlsProps) {
   const dpadRef = useRef<HTMLDivElement | null>(null);
   const dpadPointersRef = useRef<Map<number, DirectionInput>>(new Map());
   const jumpPointersRef = useRef<Set<number>>(new Set());
@@ -39,11 +40,15 @@ export function TouchControls({ onChange }: TouchControlsProps) {
     onChange({ left, right });
   }, [onChange]);
 
-  const resolveDpadDirection = (clientX: number): DirectionInput => {
+  const resolveDpadDirection = (clientX: number, clientY: number): DirectionInput => {
     const el = dpadRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return null;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (rotated) {
+      const midY = rect.top + rect.height / 2;
+      return clientY < midY ? 'left' : 'right';
+    }
     const midX = rect.left + rect.width / 2;
     return clientX < midX ? 'left' : 'right';
   };
@@ -55,7 +60,7 @@ export function TouchControls({ onChange }: TouchControlsProps) {
     } catch {
       // Ignore if pointer capture is unsupported
     }
-    const dir = resolveDpadDirection(e.clientX);
+    const dir = resolveDpadDirection(e.clientX, e.clientY);
     dpadPointersRef.current.set(e.pointerId, dir);
     syncDpad();
   };
@@ -63,7 +68,7 @@ export function TouchControls({ onChange }: TouchControlsProps) {
   const handleDpadPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dpadPointersRef.current.has(e.pointerId)) return;
     e.preventDefault();
-    const dir = resolveDpadDirection(e.clientX);
+    const dir = resolveDpadDirection(e.clientX, e.clientY);
     if (dpadPointersRef.current.get(e.pointerId) !== dir) {
       dpadPointersRef.current.set(e.pointerId, dir);
       syncDpad();

@@ -32,18 +32,38 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
   private lastLoopPerfMs = 0;
   private accumulatorMs = 0;
-  private snapshotAccumulatorMs = 0;
-  private snapshotIntervalMs = 50;
+  private ticksSinceSnapshot = 0;
+  private ticksPerSnapshot = 1;
   private lastTickDurationMs = 0;
   private droppedTicks = 0;
   private waitingExpiresAtMs = 0;
   private disposed = false;
 
   async onCreate(options: HeadBallRoomCreateOptions): Promise<void> {
-    this.config = loadServerConfig(options?.configOverrides);
+    const baseConfig = loadServerConfig(options?.configOverrides);
+    const tickRateHz =
+      typeof options?.tickRateHz === 'number' && Number.isFinite(options.tickRateHz)
+        ? Math.max(20, Math.min(120, Math.round(options.tickRateHz)))
+        : baseConfig.tickRateHz;
+    const rawSnapshotRate =
+      typeof options?.snapshotRateHz === 'number' && Number.isFinite(options.snapshotRateHz)
+        ? Math.round(options.snapshotRateHz)
+        : baseConfig.snapshotRateHz;
+    const snapshotRateHz = Math.max(10, Math.min(tickRateHz, rawSnapshotRate));
+    const matchDurationMs =
+      typeof options?.matchDurationMs === 'number' && Number.isFinite(options.matchDurationMs)
+        ? Math.max(15_000, Math.min(600_000, Math.round(options.matchDurationMs)))
+        : baseConfig.matchDurationMs;
+
+    this.config = {
+      ...baseConfig,
+      tickRateHz,
+      snapshotRateHz,
+      matchDurationMs,
+    };
     this.maxClients = 2;
     this.autoDispose = true;
-    this.snapshotIntervalMs = 1000 / this.config.snapshotRateHz;
+    this.ticksPerSnapshot = Math.max(1, Math.round(this.config.tickRateHz / this.config.snapshotRateHz));
 
     await ensureRapierInitialized();
 
@@ -52,6 +72,8 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
     state.roomCode = roomCode;
     state.phase = 'WAITING';
     state.timeRemainingMs = this.config.matchDurationMs;
+    state.tickRateHz = this.config.tickRateHz;
+    state.snapshotRateHz = this.config.snapshotRateHz;
     this.setState(state);
 
     this.waitingExpiresAtMs = Date.now() + this.config.waitingRoomTtlMs;
@@ -132,6 +154,26 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
         serverTime: performance.now(),
         serverTick: this.engine.tick,
       });
+    });
+
+    this.onMessage(CLIENT_MESSAGES.RESYNC, (client) => {
+      client.send(
+        SERVER_MESSAGES.SNAPSHOT,
+        this.engine.buildSnapshot(performance.now(), this.lastTickDurationMs, this.droppedTicks)
+      );
+    });
+
+    this.onMessage(CLIENT_MESSAGES.CONFIG, (_client, payload: { snapshotRateHz?: number }) => {
+      if (typeof payload?.snapshotRateHz === 'number' && Number.isFinite(payload.snapshotRateHz)) {
+        const nextSnapRate = Math.max(10, Math.min(this.config.tickRateHz, Math.round(payload.snapshotRateHz)));
+        this.config.snapshotRateHz = nextSnapRate;
+        this.ticksPerSnapshot = Math.max(1, Math.round(this.config.tickRateHz / nextSnapRate));
+        this.state.snapshotRateHz = nextSnapRate;
+        logger.info('HeadBallRoom', 'Room snapshot rate updated', {
+          roomId: this.roomId,
+          snapshotRateHz: nextSnapRate,
+        });
+      }
     });
   }
 
@@ -330,7 +372,7 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
 
   private startSimulationLoop(): void {
     this.lastLoopPerfMs = performance.now();
-    const pollIntervalMs = Math.max(4, Math.floor(1000 / (this.config.tickRateHz * 2)));
+    const pollIntervalMs = Math.max(2, Math.floor(1000 / (this.config.tickRateHz * 2)));
 
     this.loopTimer = setInterval(() => {
       if (this.disposed) return;
@@ -350,6 +392,7 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
       }
 
       let stepsThisCycle = 0;
+      let sentCriticalSnapshot = false;
       const tickStart = performance.now();
 
       while (
@@ -359,6 +402,7 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
         const tickResult = this.engine.stepTick(nowMs);
         this.accumulatorMs -= this.engine.tickDtMs;
         stepsThisCycle += 1;
+        this.ticksSinceSnapshot += 1;
 
         for (const event of tickResult.events) {
           this.broadcast(SERVER_MESSAGES.EVENT, event);
@@ -371,19 +415,19 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
           }
           // Immediate snapshot on critical transitions (goal, start, end)
           this.broadcastSnapshot();
-          this.snapshotAccumulatorMs = 0;
+          this.ticksSinceSnapshot = 0;
+          sentCriticalSnapshot = true;
         }
       }
 
       if (stepsThisCycle > 0) {
         this.lastTickDurationMs = Number((performance.now() - tickStart).toFixed(3));
-      }
-
-      this.snapshotAccumulatorMs += elapsedMs;
-      if (this.snapshotAccumulatorMs >= this.snapshotIntervalMs) {
-        this.snapshotAccumulatorMs %= this.snapshotIntervalMs;
-        if (this.engine.phase !== 'WAITING') {
-          this.syncSchemaTimerOnly();
+        if (
+          !sentCriticalSnapshot &&
+          this.engine.phase !== 'WAITING' &&
+          this.ticksSinceSnapshot >= this.ticksPerSnapshot
+        ) {
+          this.ticksSinceSnapshot = 0;
           this.broadcastSnapshot();
         }
       }
@@ -401,11 +445,6 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
         void this.disconnect();
       }
     }, 5_000);
-  }
-
-  private syncSchemaTimerOnly(): void {
-    this.state.countdownSeconds = Math.ceil(this.engine.countdownMs / 1000);
-    this.state.timeRemainingMs = Math.round(this.engine.timeRemainingMs);
   }
 
   private syncSchemaFromEngine(): void {

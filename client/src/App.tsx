@@ -1,10 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { RoomStateSummary, ServerEvent, WorldSnapshot } from '@headball/shared';
-import { GameView } from './components/GameView.js';
-import { HomeScreen } from './components/HomeScreen.js';
+import {
+  SNAPSHOT_INTERPOLATION_DELAY_MS,
+  type RoomCreateConfig,
+  type RoomStateSummary,
+  type WorldSnapshot,
+} from '@headball/shared';
+import { GameView, type RealtimeSink } from './components/GameView.js';
+import { HomeScreen, type ClientRuntimeConfig } from './components/HomeScreen.js';
 import { LobbyScreen } from './components/LobbyScreen.js';
 import { SoundSynthesizer } from './game/SoundSynthesizer.js';
 import { ColyseusTransportAdapter } from './network/ColyseusAdapter.js';
+import {
+  clearRoomCodeFromUrl,
+  loadSavedNickname,
+  readInitialRoomCodeFromUrl,
+  saveNickname,
+} from './utils/qrInvite.js';
+
+function getHudSignature(s: WorldSnapshot): string {
+  const clockSec = Math.max(0, Math.ceil(s.timeRemainingMs / 1000));
+  const cdSec = s.countdownMs > 0 ? Math.ceil(s.countdownMs / 1000) : 0;
+  return `${s.phase}|${s.pausedForDisconnect}|${s.scores[0]}:${s.scores[1]}|${clockSec}|${cdSec}`;
+}
+
+function readEnvPositiveInt(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 
 export function App() {
   const transport = useMemo(() => new ColyseusTransportAdapter(), []);
@@ -12,17 +35,25 @@ export function App() {
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<RoomStateSummary | null>(null);
-  const [latestSnapshot, setLatestSnapshot] = useState<WorldSnapshot | null>(null);
-  const [latestEvent, setLatestEvent] = useState<ServerEvent | null>(null);
-  const [rttMs, setRttMs] = useState(0);
+  const [hudSnapshot, setHudSnapshot] = useState<WorldSnapshot | null>(null);
+  const [hudRttMs, setHudRttMs] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [clientConfig, setClientConfig] = useState<ClientRuntimeConfig>(() => ({
+    targetFps: readEnvPositiveInt(import.meta.env.VITE_TARGET_FPS),
+    interpDelayMs:
+      readEnvPositiveInt(import.meta.env.VITE_INTERP_DELAY_MS) ?? SNAPSHOT_INTERPOLATION_DELAY_MS,
+  }));
+  const [savedNickname, setSavedNickname] = useState<string>(() => loadSavedNickname('Striker'));
+  const [inviteRoomCode, setInviteRoomCode] = useState<string | null>(() => readInitialRoomCodeFromUrl());
   const [storedReconnect, setStoredReconnect] = useState<{ roomCode: string } | null>(() =>
     transport.hasStoredSession()
   );
 
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
+  const realtimeSinkRef = useRef<RealtimeSink | null>(null);
+  const lastHudSigRef = useRef<string>('');
 
   useEffect(() => {
     transport.setHandlers({
@@ -30,14 +61,20 @@ export function App() {
         setRoomState(nextState);
       },
       onSnapshot: (snapshot) => {
-        setLatestSnapshot(snapshot);
+        realtimeSinkRef.current?.onSnapshot(snapshot);
+        const nextSig = getHudSignature(snapshot);
+        if (nextSig !== lastHudSigRef.current) {
+          lastHudSigRef.current = nextSig;
+          setHudSnapshot(snapshot);
+        }
       },
       onEvent: (event) => {
-        setLatestEvent(event);
+        realtimeSinkRef.current?.onEvent(event);
       },
       onPong: (pong) => {
         const measured = Math.max(0, Math.round(performance.now() - pong.clientTime));
-        setRttMs(measured);
+        realtimeSinkRef.current?.onPong(pong);
+        setHudRttMs((prev) => (prev !== measured ? measured : prev));
       },
       onError: (msg) => {
         setError(msg);
@@ -45,8 +82,9 @@ export function App() {
       onDisconnect: (_code, reason) => {
         setSessionId(null);
         setRoomState(null);
-        setLatestSnapshot(null);
-        setLatestEvent(null);
+        lastHudSigRef.current = '';
+        setHudSnapshot(null);
+        setHudRttMs(null);
         setStoredReconnect(transport.hasStoredSession());
         if (reason !== 'Left room') {
           setError('Connection to match lost. You can reconnect if the grace window is active.');
@@ -55,21 +93,26 @@ export function App() {
     });
   }, [transport]);
 
-  // Periodic RTT ping while connected to a room
+  // Measure RTT immediately on join and every 1000ms while connected
   useEffect(() => {
     if (!sessionId) return;
+    transport.sendPing(performance.now());
     const interval = window.setInterval(() => {
       transport.sendPing(performance.now());
     }, 1000);
     return () => window.clearInterval(interval);
   }, [sessionId, transport]);
 
-  const handleCreateRoom = async (nickname: string) => {
+  const handleCreateRoom = async (nickname: string, roomConfig?: RoomCreateConfig) => {
     setBusy(true);
     setError(null);
     sound.resetEventCache();
+    saveNickname(nickname);
+    setSavedNickname(loadSavedNickname('Striker'));
+    clearRoomCodeFromUrl();
+    setInviteRoomCode(null);
     try {
-      const info = await transport.createRoom(nickname);
+      const info = await transport.createRoom(nickname, roomConfig);
       setSessionId(info.sessionId);
       setStoredReconnect(null);
     } catch (err) {
@@ -83,6 +126,10 @@ export function App() {
     setBusy(true);
     setError(null);
     sound.resetEventCache();
+    saveNickname(nickname);
+    setSavedNickname(loadSavedNickname('Striker'));
+    clearRoomCodeFromUrl();
+    setInviteRoomCode(null);
     try {
       const info = await transport.joinRoomByCode(code, nickname);
       setSessionId(info.sessionId);
@@ -117,20 +164,28 @@ export function App() {
     await transport.leave(true);
     setSessionId(null);
     setRoomState(null);
-    setLatestSnapshot(null);
-    setLatestEvent(null);
+    lastHudSigRef.current = '';
+    setHudSnapshot(null);
+    setHudRttMs(null);
     setStoredReconnect(null);
   };
 
   if (!sessionId || !roomState) {
     return (
       <HomeScreen
-        initialNickname="Striker"
+        initialNickname={savedNickname}
+        inviteRoomCode={inviteRoomCode}
         busy={busy}
         error={error}
         storedReconnectCode={storedReconnect?.roomCode ?? null}
+        clientConfig={clientConfig}
+        onUpdateClientConfig={(patch) => setClientConfig((prev) => ({ ...prev, ...patch }))}
         onCreateRoom={handleCreateRoom}
         onJoinRoom={handleJoinRoom}
+        onDismissInvite={() => {
+          clearRoomCodeFromUrl();
+          setInviteRoomCode(null);
+        }}
         onReconnect={handleReconnect}
         onDismissReconnect={() => {
           transport.clearStoredSession();
@@ -145,6 +200,7 @@ export function App() {
       <LobbyScreen
         roomState={roomState}
         localSessionId={sessionId}
+        rttMs={hudRttMs}
         onToggleReady={(ready) => transport.sendReady(ready)}
         onLeaveRoom={handleLeaveRoom}
       />
@@ -157,9 +213,11 @@ export function App() {
       sound={sound}
       roomState={roomState}
       localSessionId={sessionId}
-      latestSnapshot={latestSnapshot}
-      latestEvent={latestEvent}
-      rttMs={rttMs}
+      hudSnapshot={hudSnapshot}
+      hudRttMs={hudRttMs}
+      clientConfig={clientConfig}
+      onUpdateClientConfig={(patch) => setClientConfig((prev) => ({ ...prev, ...patch }))}
+      realtimeSinkRef={realtimeSinkRef}
       onRequestRematch={(req) => transport.sendRematch(req)}
       onLeaveRoom={handleLeaveRoom}
     />

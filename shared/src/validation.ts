@@ -39,11 +39,26 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     return null;
   }
 
+  const rawTargetTick = candidate.targetTick;
+  let targetTick: number | undefined;
+  if (rawTargetTick !== undefined) {
+    if (
+      typeof rawTargetTick !== 'number' ||
+      !Number.isInteger(rawTargetTick) ||
+      rawTargetTick < 0 ||
+      rawTargetTick > 10_000_000
+    ) {
+      return null;
+    }
+    targetTick = rawTargetTick;
+  }
+
   return {
     seq,
     move: move as MoveDirection,
     jump,
     kick,
     clientTime,
+    ...(targetTick !== undefined ? { targetTick } : {}),
   };
 }

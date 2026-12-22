@@ -4,7 +4,9 @@ import {
   DEFAULT_TICK_RATE_HZ,
   GOAL_PAUSE_DURATION_MS,
   INPUT_TIMEOUT_MS,
+  MAX_INPUT_LEAD_TICKS,
   MAX_INPUT_RATE_PER_SEC,
+  MAX_STATE_HISTORY,
   type EndReason,
   type MatchPhase,
   type PlayerInputMessage,
@@ -22,6 +24,9 @@ export interface PlayerEngineSlot {
   lastAckSeq: number;
   lastInputAtMs: number;
   activeInput: PhysicsInputCommand;
+  latchedJump: boolean;
+  latchedKick: boolean;
+  tickInputs: Map<number, PhysicsInputCommand>;
   rateWindowStartMs: number;
   rateCount: number;
 }
@@ -60,6 +65,7 @@ export class MatchEngine {
   private nextEventId = 1;
   private slots: [PlayerEngineSlot | null, PlayerEngineSlot | null] = [null, null];
   private goalAwardedThisRound = false;
+  private stateHistory: WorldSnapshot[] = [];
 
   constructor(options: MatchEngineOptions = {}) {
     this.tickRateHz = options.tickRateHz ?? DEFAULT_TICK_RATE_HZ;
@@ -79,6 +85,9 @@ export class MatchEngine {
       lastAckSeq: 0,
       lastInputAtMs: nowMs,
       activeInput: { move: 0, jump: false, kick: false },
+      latchedJump: false,
+      latchedKick: false,
+      tickInputs: new Map(),
       rateWindowStartMs: nowMs,
       rateCount: 0,
     };
@@ -90,6 +99,9 @@ export class MatchEngine {
     entry.connected = connected;
     if (!connected) {
       entry.activeInput = { move: 0, jump: false, kick: false };
+      entry.latchedJump = false;
+      entry.latchedKick = false;
+      entry.tickInputs.clear();
     } else {
       entry.lastInputAtMs = nowMs;
     }
@@ -118,10 +130,14 @@ export class MatchEngine {
     this.endReason = 'NONE';
     this.goalAwardedThisRound = false;
     this.pausedForDisconnect = false;
+    this.stateHistory = [];
     this.physics.resetPositions();
     for (const slot of [0, 1] as const) {
       if (this.slots[slot]) {
         this.slots[slot]!.activeInput = { move: 0, jump: false, kick: false };
+        this.slots[slot]!.latchedJump = false;
+        this.slots[slot]!.latchedKick = false;
+        this.slots[slot]!.tickInputs.clear();
       }
     }
   }
@@ -154,11 +170,35 @@ export class MatchEngine {
 
     entry.lastAckSeq = validated.seq;
     entry.lastInputAtMs = nowMs;
-    entry.activeInput = {
+    const cmd: PhysicsInputCommand = {
       move: validated.move,
       jump: validated.jump,
       kick: validated.kick,
     };
+    entry.activeInput = cmd;
+
+    // Schedule into bounded tick window if targetTick is provided (spreads low-FPS batched inputs accurately)
+    if (validated.targetTick !== undefined && this.phase === 'PLAYING') {
+      const scheduledTick = Math.max(
+        this.tick + 1,
+        Math.min(this.tick + MAX_INPUT_LEAD_TICKS, validated.targetTick)
+      );
+      const existing = entry.tickInputs.get(scheduledTick);
+      entry.tickInputs.set(scheduledTick, {
+        move: cmd.move,
+        jump: (existing?.jump ?? false) || cmd.jump,
+        kick: (existing?.kick ?? false) || cmd.kick,
+      });
+      for (const tickKey of entry.tickInputs.keys()) {
+        if (tickKey <= this.tick) {
+          entry.tickInputs.delete(tickKey);
+        }
+      }
+    } else {
+      // Latch rising-edge taps so rapid jump/kick taps between server ticks are never lost without delaying move
+      if (validated.jump) entry.latchedJump = true;
+      if (validated.kick) entry.latchedKick = true;
+    }
     return true;
   }
 
@@ -292,6 +332,12 @@ export class MatchEngine {
       }
     }
 
+    // Record bounded authoritative state history ring
+    this.stateHistory.push(this.buildSnapshot(nowMs));
+    if (this.stateHistory.length > MAX_STATE_HISTORY) {
+      this.stateHistory.shift();
+    }
+
     return {
       events,
       phaseChanged: this.phase !== initialPhase,
@@ -299,18 +345,59 @@ export class MatchEngine {
     };
   }
 
+  getHistoryLength(): number {
+    return this.stateHistory.length;
+  }
+
+  getSnapshotAtTick(targetTick: number): WorldSnapshot | null {
+    return this.stateHistory.find((s) => s.tick === targetTick) ?? null;
+  }
+
   private resolvePlayerInput(slot: PlayerSlot, nowMs: number): PhysicsInputCommand {
     const entry = this.slots[slot];
     if (!entry || !entry.connected) {
       return { move: 0, jump: false, kick: false };
     }
+
+    // Discard any expired tick-targeted entries from past ticks
+    for (const tickKey of entry.tickInputs.keys()) {
+      if (tickKey < this.tick) {
+        entry.tickInputs.delete(tickKey);
+      }
+    }
+
+    const scheduled = entry.tickInputs.get(this.tick);
+    if (scheduled) {
+      entry.tickInputs.delete(this.tick);
+      entry.activeInput = scheduled;
+      const jump = scheduled.jump || entry.latchedJump;
+      const kick = scheduled.kick || entry.latchedKick;
+      entry.latchedJump = false;
+      entry.latchedKick = false;
+      return {
+        move: scheduled.move,
+        jump,
+        kick,
+      };
+    }
+
     // Stop movement if input expired (e.g., network hiccup / stale held state)
     if (nowMs - entry.lastInputAtMs > INPUT_TIMEOUT_MS) {
       entry.activeInput.move = 0;
       entry.activeInput.jump = false;
       entry.activeInput.kick = false;
+      entry.latchedJump = false;
+      entry.latchedKick = false;
     }
-    return entry.activeInput;
+    const jump = entry.activeInput.jump || entry.latchedJump;
+    const kick = entry.activeInput.kick || entry.latchedKick;
+    entry.latchedJump = false;
+    entry.latchedKick = false;
+    return {
+      move: entry.activeInput.move,
+      jump,
+      kick,
+    };
   }
 
   private concludeTimeUp(): ServerEvent {

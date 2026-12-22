@@ -12,6 +12,7 @@ export interface PlayerInputMessage {
   jump: boolean;
   kick: boolean;
   clientTime: number;
+  targetTick?: number;
 }
 
 export interface PlayerSnapshot {
@@ -98,6 +99,12 @@ export interface PlayerMeta {
   reconnectDeadlineMs: number;
 }
 
+export interface RoomCreateConfig {
+  tickRateHz?: number;
+  snapshotRateHz?: number;
+  matchDurationMs?: number;
+}
+
 export interface RoomStateSummary {
   roomCode: string;
   phase: MatchPhase;
@@ -106,10 +113,12 @@ export interface RoomStateSummary {
   winnerSlot: PlayerSlot | -1;
   endReason: EndReason;
   pausedForDisconnect: boolean;
+  tickRateHz: number;
+  snapshotRateHz: number;
   players: PlayerMeta[];
 }
 
-export interface RoomJoinOptions {
+export interface RoomJoinOptions extends RoomCreateConfig {
   nickname: string;
   roomCode?: string;
 }
@@ -139,6 +148,8 @@ export const CLIENT_MESSAGES = {
   READY: 'ready',
   REMATCH: 'rematch',
   PING: 'ping',
+  RESYNC: 'resync',
+  CONFIG: 'config',
 } as const;
 
 export const SERVER_MESSAGES = {

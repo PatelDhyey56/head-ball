@@ -1,8 +1,14 @@
 import {
+  BALL_RADIUS,
   BALL_SPAWN_X,
   BALL_SPAWN_Y,
+  CEILING_Y,
+  GRAVITY,
+  GROUND_Y,
+  LEFT_ARENA_WALL_X,
   MAX_EXTRAPOLATION_MS,
   MAX_SNAPSHOT_BUFFER,
+  RIGHT_ARENA_WALL_X,
   SNAPSHOT_INTERPOLATION_DELAY_MS,
   type BallSnapshot,
   type PlayerSlot,
@@ -28,6 +34,10 @@ function lerp(a: number, b: number, t: number): number {
 function lerpAngle(a: number, b: number, t: number): number {
   const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
   return a + diff * t;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
 }
 
 function interpolatePlayer(
@@ -73,6 +83,23 @@ export class SnapshotBuffer {
   private buffer: BufferedSnapshot[] = [];
   private lastAcceptedTick = -1;
   private lastReceivedPerfMs = 0;
+  private arrivalJitterMs = 0;
+  private baseDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
+  private effectiveDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
+
+  setBaseDelayMs(delayMs: number): void {
+    if (Number.isFinite(delayMs)) {
+      this.baseDelayMs = clamp(Math.round(delayMs), 15, 150);
+    }
+  }
+
+  getBaseDelayMs(): number {
+    return this.baseDelayMs;
+  }
+
+  getEffectiveDelayMs(): number {
+    return Math.round(this.effectiveDelayMs);
+  }
 
   push(snapshot: WorldSnapshot, nowPerfMs: number): boolean {
     // Reject out-of-order or duplicate snapshots
@@ -85,6 +112,16 @@ export class SnapshotBuffer {
       snapshot.phase === this.buffer[this.buffer.length - 1].snapshot.phase
     ) {
       return false;
+    }
+
+    if (this.lastReceivedPerfMs > 0 && this.buffer.length > 0) {
+      const prev = this.buffer[this.buffer.length - 1];
+      const arrivalDelta = nowPerfMs - prev.receivedAtPerfMs;
+      const serverDelta = Math.max(0, snapshot.serverTime - prev.snapshot.serverTime);
+      if (serverDelta > 0 && serverDelta < 250 && arrivalDelta < 350) {
+        const instantJitter = Math.abs(arrivalDelta - serverDelta);
+        this.arrivalJitterMs = lerp(this.arrivalJitterMs, Math.min(80, instantJitter), 0.14);
+      }
     }
 
     this.lastAcceptedTick = snapshot.tick;
@@ -105,6 +142,7 @@ export class SnapshotBuffer {
     this.buffer = [];
     this.lastAcceptedTick = seedSnapshot ? seedSnapshot.tick : -1;
     this.lastReceivedPerfMs = seedSnapshot ? nowPerfMs : 0;
+    this.arrivalJitterMs = 0;
     if (seedSnapshot) {
       this.buffer.push({
         receivedAtPerfMs: nowPerfMs,
@@ -147,7 +185,13 @@ export class SnapshotBuffer {
       };
     }
 
-    const targetRenderTime = nowPerfMs - SNAPSHOT_INTERPOLATION_DELAY_MS;
+    const adaptiveDelayMs = clamp(
+      this.baseDelayMs + this.arrivalJitterMs * 1.4,
+      this.baseDelayMs,
+      180
+    );
+    this.effectiveDelayMs = adaptiveDelayMs;
+    const targetRenderTime = nowPerfMs - adaptiveDelayMs;
 
     // Find bracketing snapshots around targetRenderTime
     for (let i = 0; i < this.buffer.length - 1; i++) {
@@ -156,7 +200,7 @@ export class SnapshotBuffer {
 
       if (targetRenderTime >= older.receivedAtPerfMs && targetRenderTime <= newer.receivedAtPerfMs) {
         const span = newer.receivedAtPerfMs - older.receivedAtPerfMs;
-        const alpha = span > 0 ? Math.max(0, Math.min(1, (targetRenderTime - older.receivedAtPerfMs) / span)) : 1;
+        const alpha = span > 0 ? clamp((targetRenderTime - older.receivedAtPerfMs) / span, 0, 1) : 1;
 
         return {
           ball: interpolateBall(older.snapshot.ball, newer.snapshot.ball, alpha),
@@ -169,7 +213,7 @@ export class SnapshotBuffer {
       }
     }
 
-    // If targetRenderTime is ahead of the newest snapshot, apply bounded extrapolation
+    // If targetRenderTime is ahead of the newest snapshot, apply gravity-aware bounded extrapolation
     if (targetRenderTime > latestEntry.receivedAtPerfMs) {
       const extrapMs = Math.min(MAX_EXTRAPOLATION_MS, targetRenderTime - latestEntry.receivedAtPerfMs);
       const dt = extrapMs / 1000;
@@ -184,11 +228,21 @@ export class SnapshotBuffer {
         };
       };
 
+      const nextBallX = clamp(
+        latest.ball.x + latest.ball.vx * dt,
+        LEFT_ARENA_WALL_X + BALL_RADIUS,
+        RIGHT_ARENA_WALL_X - BALL_RADIUS
+      );
+      const rawBallY = latest.ball.y + latest.ball.vy * dt + 0.5 * GRAVITY * dt * dt;
+      const nextBallY = clamp(rawBallY, CEILING_Y + BALL_RADIUS, GROUND_Y - BALL_RADIUS);
+      const nextBallVy = nextBallY >= GROUND_Y - BALL_RADIUS ? 0 : latest.ball.vy + GRAVITY * dt;
+
       return {
         ball: {
           ...latest.ball,
-          x: latest.ball.x + latest.ball.vx * dt,
-          y: latest.ball.y + latest.ball.vy * dt,
+          x: nextBallX,
+          y: nextBallY,
+          vy: nextBallVy,
           angle: latest.ball.angle + latest.ball.angularVelocity * dt,
         },
         players: [

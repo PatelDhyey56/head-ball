@@ -85,10 +85,13 @@ export const DEFAULT_WAITING_ROOM_TTL_MS = 600_000;
 // Input & sync bounds
 export const INPUT_TIMEOUT_MS = 250;
 export const MAX_INPUT_HISTORY = 120;
+export const MAX_INPUT_LEAD_TICKS = 12;
+export const MAX_STATE_HISTORY = 32;
 export const MAX_SNAPSHOT_BUFFER = 32;
 export const SNAPSHOT_INTERPOLATION_DELAY_MS = 45;
 export const MAX_EXTRAPOLATION_MS = 100;
 export const MAX_INPUT_RATE_PER_SEC = 140;
+export const RECONCILIATION_DEADZONE = 0.015;
 export const RECONCILIATION_SNAP_THRESHOLD = 1.6;
 
 export const HEAD_BALL_ROOM_NAME = 'head_ball';

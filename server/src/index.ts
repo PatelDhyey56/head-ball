@@ -28,10 +28,42 @@ export async function startHeadBallServer(
   await ensureRapierInitialized();
 
   const app = express();
+  app.set('trust proxy', 1);
+
+  const allowedOrigins =
+    config.clientOrigin === '*'
+      ? null
+      : config.clientOrigin
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean);
+
   app.use(
-    cors({
-      origin: config.clientOrigin === '*' ? true : config.clientOrigin,
-      credentials: true,
+    cors((req, callback) => {
+      const requestOrigin = req.headers.origin;
+      const forwardedHost = req.headers['x-forwarded-host'];
+      const hostHeader =
+        (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+
+      let isSameHost = false;
+      if (requestOrigin && hostHeader) {
+        try {
+          isSameHost = new URL(requestOrigin).host === hostHeader;
+        } catch {
+          isSameHost = false;
+        }
+      }
+
+      const allow =
+        !requestOrigin ||
+        !allowedOrigins ||
+        isSameHost ||
+        allowedOrigins.includes(requestOrigin);
+
+      callback(null, {
+        origin: allow,
+        credentials: true,
+      });
     })
   );
   app.use(express.json());
@@ -42,6 +74,8 @@ export async function startHeadBallServer(
       activeRooms: roomRegistry.size(),
       tickRateHz: config.tickRateHz,
       snapshotRateHz: config.snapshotRateHz,
+      matchDurationMs: config.matchDurationMs,
+      reconnectGraceSeconds: config.reconnectGraceSeconds,
     });
   });
 
@@ -68,7 +102,11 @@ export async function startHeadBallServer(
   if (existsSync(clientDistDir)) {
     app.use(express.static(clientDistDir));
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api') || req.path === '/health') {
+      if (
+        req.path.startsWith('/api') ||
+        req.path.startsWith('/matchmake') ||
+        req.path === '/health'
+      ) {
         next();
         return;
       }
@@ -77,9 +115,14 @@ export async function startHeadBallServer(
   }
 
   const httpServer = http.createServer(app);
+  httpServer.on('connection', (socket) => {
+    socket.setNoDelay(true);
+  });
+
   const gameServer = new Server({
     transport: new WebSocketTransport({
       server: httpServer,
+      perMessageDeflate: false,
     }),
   });
 
@@ -114,10 +157,22 @@ const isEntrypoint =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
-  startHeadBallServer().catch((err) => {
-    logger.error('Server', 'Fatal startup error', {
-      error: err instanceof Error ? err.message : String(err),
+  startHeadBallServer()
+    .then((started) => {
+      const shutdown = (signal: string) => {
+        logger.info('Server', `Received ${signal}, shutting down gracefully`);
+        started
+          .close()
+          .then(() => process.exit(0))
+          .catch(() => process.exit(1));
+      };
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
+      process.once('SIGINT', () => shutdown('SIGINT'));
+    })
+    .catch((err) => {
+      logger.error('Server', 'Fatal startup error', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      process.exit(1);
     });
-    process.exit(1);
-  });
 }

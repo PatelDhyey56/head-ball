@@ -3,6 +3,7 @@ import {
   MAX_INPUT_HISTORY,
   PLAYER_SPAWN_X,
   PLAYER_SPAWN_Y,
+  RECONCILIATION_DEADZONE,
   RECONCILIATION_SNAP_THRESHOLD,
   stepPlayerKinematics,
   type KinematicsInput,
@@ -17,7 +18,7 @@ interface QueuedInput {
 }
 
 export class InputPredictor {
-  private readonly fixedDtSeconds = 1 / DEFAULT_TICK_RATE_HZ;
+  private fixedDtSeconds = 1 / DEFAULT_TICK_RATE_HZ;
   private seq = 0;
   private state: PlayerKinematicsState;
   private pendingInputs: QueuedInput[] = [];
@@ -29,6 +30,12 @@ export class InputPredictor {
 
   constructor(slot: PlayerSlot = 0) {
     this.state = this.createInitialState(slot);
+  }
+
+  setTickRateHz(tickRateHz: number): void {
+    if (Number.isFinite(tickRateHz) && tickRateHz > 0) {
+      this.fixedDtSeconds = 1 / tickRateHz;
+    }
   }
 
   private createInitialState(slot: PlayerSlot): PlayerKinematicsState {
@@ -72,7 +79,12 @@ export class InputPredictor {
     }
   }
 
-  stepLocalInput(input: KinematicsInput, nowMs: number, canControl: boolean): PlayerInputMessage | null {
+  stepLocalInput(
+    input: KinematicsInput,
+    nowMs: number,
+    canControl: boolean,
+    targetTick?: number
+  ): PlayerInputMessage | null {
     const effectiveInput: KinematicsInput = canControl
       ? input
       : { move: 0, jump: false, kick: false };
@@ -88,6 +100,7 @@ export class InputPredictor {
       jump: effectiveInput.jump,
       kick: effectiveInput.kick,
       clientTime: Math.round(nowMs),
+      ...(targetTick !== undefined ? { targetTick } : {}),
     };
 
     const stepResult = stepPlayerKinematics(this.state, effectiveInput, this.fixedDtSeconds, true);
@@ -147,6 +160,10 @@ export class InputPredictor {
     if (snapImmediate || error > RECONCILIATION_SNAP_THRESHOLD) {
       this.visualOffsetX = 0;
       this.visualOffsetY = 0;
+    } else if (error < RECONCILIATION_DEADZONE) {
+      // Ignore tiny sub-1.5cm float noise during high-RTT replay to keep motion silky smooth
+      this.visualOffsetX *= 0.5;
+      this.visualOffsetY *= 0.5;
     } else {
       this.visualOffsetX = prevX - reconciled.x;
       this.visualOffsetY = prevY - reconciled.y;

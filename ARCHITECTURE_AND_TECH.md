@@ -12,7 +12,7 @@ The repository uses **npm workspaces** (`package.json`) with three strictly deco
 |---|---|---|
 | `@headball/shared` | `shared/` | Single source of truth for arena geometry, physics constants, network protocol contracts, room code validation, input validation, and pure player kinematics (`stepPlayerKinematics`, `computeKickImpulse`). Zero Node-only or browser-only dependencies. |
 | `@headball/server` | `server/` | Authoritative game server: HTTP room code lookup, Colyseus WebSocket room lifecycle, fixed-timestep simulation loop, isolated Rapier 2D physics world per match, goal detection, and disconnect/reconnect grace handling. |
-| `@headball/client` | `client/` | Browser client: React UI shell (Home, Lobby, HUD, Touch Controls, Debug Overlay), transport adapter boundary, Phaser 3 renderer, local input prediction + reconciliation, snapshot interpolation buffer, and Web Audio synthesizer. |
+| `@headball/client` | `client/` | Responsive browser client: React UI shell (Home, Lobby QR Invite, QR Scanner Modal, HUD, Multi-Touch Controls, Debug Overlay), zero-rerender `RealtimeSink` bridge, transport adapter boundary, Phaser 3 renderer, local input prediction + reconciliation, adaptive snapshot interpolation buffer, and Web Audio synthesizer. |
 
 ```mermaid
 flowchart LR
@@ -58,16 +58,17 @@ flowchart LR
 - Sharing `PlayerInputMessage`, `WorldSnapshot`, `ServerEvent`, and `stepPlayerKinematics` eliminates protocol drift between client prediction and server authority.
 
 ### 2.2 Node.js + Express (`server/src/index.ts`)
-- **Express** serves two lightweight HTTP endpoints alongside Colyseus on the same HTTP server:
+- **Express** enables `trust proxy` for reverse-proxy hosting, configures CORS for `*`, comma-separated `CLIENT_ORIGIN` lists, and automatic same-host requests, and serves two lightweight HTTP endpoints alongside Colyseus on the same HTTP server:
   - `GET /health` — reports active room count and configured tick/snapshot rates.
   - `GET /api/rooms/:code` — validates the 6-character code via `RoomRegistry.resolve()` and maps it to an internal Colyseus `roomId` (rejecting invalid, missing, expired, full, or already-started rooms with explicit status codes).
-- In production (`npm run build && npm start`), Express also serves the built Vite static bundle from `client/dist`.
+- In production (`npm run build && npm start`), Express serves the built Vite static bundle from `client/dist` (excluding `/api`, `/matchmake`, and `/health` from the SPA fallback) and registers `SIGTERM` / `SIGINT` graceful shutdown handlers.
 
 ### 2.3 Colyseus + WebSocketTransport + Schema (`server/src/rooms/`)
 - **Colyseus** (`@colyseus/core` + `@colyseus/ws-transport`) manages multiplayer rooms (`HeadBallRoom`), seat limits (`maxClients = 2`), authentication (`onAuth`), room locking, and reconnection (`allowReconnection`).
-- **Colyseus Schema** (`@colyseus/schema` in `HeadBallSchema.ts`) reliably synchronizes low-frequency room metadata (`roomCode`, `phase`, `countdownSeconds`, `timeRemainingMs`, `winnerSlot`, `endReason`, `pausedForDisconnect`, and `PlayerMetaSchema` map).
+- **Low-latency socket configuration:** `WebSocketTransport` disables per-message zlib compression (`perMessageDeflate: false`) and HTTP sockets set `socket.setNoDelay(true)` (`TCP_NODELAY`) so real-time packets flush immediately.
+- **Colyseus Schema** (`@colyseus/schema` in `HeadBallSchema.ts`) synchronizes low-frequency room metadata (`roomCode`, `phase`, `countdownSeconds`, `timeRemainingMs`, `winnerSlot`, `endReason`, `pausedForDisconnect`, and `PlayerMetaSchema` map) only on phase, score, or player transitions.
 - **Security boundary:** Reconnect credentials (`room.reconnectionToken`) are managed natively by Colyseus per individual client and stored only in that browser tab's `sessionStorage`. They are never placed into `HeadBallSchema` or broadcast to the other player.
-- **High-frequency snapshots (`SNAPSHOT`) & discrete events (`EVENT`)** bypass Schema diffing and are sent via `room.broadcast()` so 30 Hz physics frames stay compact and predictable.
+- **High-frequency snapshots (`SNAPSHOT`) & discrete events (`EVENT`)** bypass Schema diffing and are sent via `room.broadcast()` at a tick-aligned `30 Hz` cadence (`DEFAULT_SNAPSHOT_RATE_HZ = 30`).
 
 ### 2.4 Rapier 2D WebAssembly (`server/src/simulation/PhysicsWorld.ts`)
 - **Rapier 2D** (`@dimforge/rapier2d-compat`) runs an isolated `RAPIER.World` instance inside server memory for every active match (and frees it in `onDispose()`).
@@ -78,13 +79,15 @@ flowchart LR
   - **Arena & Goals:** Ground, ceiling, upper walls above each crossbar, rounded crossbar circles (`CROSSBAR_RADIUS = 0.09m`), goal back nets, goal roofs, and **Rapier sensor colliders** (`setSensor(true)`) inside each goal mouth.
   - **Collision Groups:** 32-bit bitmasks (`COLLISION_GROUP_WORLD`, `COLLISION_GROUP_PLAYER`, `COLLISION_GROUP_BALL`, `COLLISION_GROUP_GOAL_SENSOR`) ensure goal sensors intersect only the ball while players and the ball collide properly with the arena and each other.
 
-### 2.5 React 19 + Vite (`client/src/`)
-- **Vite** handles fast ESM development (`vite` on port `5173`) and production bundling (`vite build`).
-- **React** renders the UI screens (`HomeScreen`, `LobbyScreen`), scoreboard HUD, countdown/goal/disconnect/end-match overlays, mobile multi-touch controls, and the `F3` Debug Overlay without interfering with Phaser's `requestAnimationFrame` canvas loop.
+### 2.5 React 19 + Vite + Responsive / QR Shell (`client/src/`)
+- **Vite** handles fast ESM development (`vite` on port `5173`, proxying `/api` and `/health` to the backend) and production bundling (`vite build`).
+- **React** renders the UI screens (`HomeScreen`, `LobbyScreen`), `QrScannerModal` (`qrcode` generation + `jsqr` camera/image scanning + `?room=<CODE>` invite deep links), scoreboard HUD, countdown/goal/disconnect/end-match overlays, rotation-aware multi-touch controls (`TouchControls.tsx`), and the `F3` Debug Overlay.
+- **Zero-rerender real-time bridge (`RealtimeSink`):** `App.tsx` forwards `WorldSnapshot`, `ServerEvent`, and `RTT` samples directly to `HeadBallScene` via `realtimeSinkRef`, updating React HUD state only when phase, scores, pause state, or whole-second timer digits change (~1 Hz).
+- **Small-screen horizontal mode:** On portrait screens `<= 768px` wide, `GameView` automatically activates a CSS-rotated horizontal layout (`force-landscape`) with safe-area inset support and an `Upright`/`Horiz` toggle.
 
 ### 2.6 Phaser 3 (`client/src/game/HeadBallScene.ts`)
-- **Phaser 3** (`Phaser.AUTO` WebGL/Canvas with `Phaser.Scale.FIT` and `Phaser.Scale.CENTER_BOTH`) renders at the display refresh rate independently of the 60 Hz physics tick.
-- All visuals (stadium sky, stands, floodlights, striped turf, goalposts & nets, spinning soccer ball, big-head characters with animated kicking boots, ground shadows, and goal particle bursts) are drawn procedurally with Phaser Graphics/Shapes—requiring zero external copyrighted artwork.
+- **Phaser 3** (`Phaser.AUTO` WebGL/Canvas with `Phaser.Scale.NONE` and `ResizeObserver`-driven `16:9` `fitCanvas()` sizing) renders at the display refresh rate independently of the 60 Hz physics tick, ensuring exact scaling across mobile Safari/Chrome, `force-landscape` CSS rotation, tablets, and desktops.
+- All visuals (stadium sky, stands, floodlights, striped turf, goalposts & nets, spinning soccer ball with high-speed motion trail, big-head characters with ball-tracking pupils, sprint lean, animated kicking boots, turf dust puffs, ground shadows, and goal particle bursts) are drawn procedurally with Phaser Graphics/Shapes—requiring zero external copyrighted artwork.
 
 ### 2.7 Web Audio API (`client/src/game/SoundSynthesizer.ts`)
 - Synthesizes kick, jump, whistle, and goal fanfare sounds directly in the browser using `AudioContext` oscillators and gain envelopes.
@@ -99,15 +102,17 @@ Inside `HeadBallRoom.ts`, the server runs a monotonic-clock loop (`performance.n
 1. **Fixed 60 Hz Physics Step (`16.67 ms`):**
    - Elapsed wall time accumulates into `accumulatorMs`.
    - Catch-up is bounded by `MAX_SIMULATION_STEPS_PER_FRAME = 5` to prevent a spiral of death under CPU spikes; overflow is tracked in `droppedTicks`, and step CPU time is recorded in `tickDurationMs`.
-2. **Input Validation (`MatchEngine.acceptInput`):**
-   - Every incoming `PlayerInputMessage` is checked by `validatePlayerInput()` (valid integer `seq`, `move ∈ {-1, 0, 1}`, boolean `jump` and `kick`, finite `clientTime`).
-   - Enforces a per-player rate limit (`MAX_INPUT_RATE_PER_SEC = 140`), rejects stale/out-of-order `seq <= lastAckSeq`, and expires held inputs after `INPUT_TIMEOUT_MS = 250` ms if packets stop arriving.
+2. **Input Validation, Tick Scheduling & Rising-Edge Latching (`MatchEngine.acceptInput`):**
+   - Every incoming `PlayerInputMessage` is checked by `validatePlayerInput()` (valid integer `seq`, `move ∈ {-1, 0, 1}`, boolean `jump` and `kick`, finite `clientTime`, optional integer `targetTick`).
+   - Enforces a per-player rate limit (`MAX_INPUT_RATE_PER_SEC = 140`), rejects stale/out-of-order `seq <= lastAckSeq`, clamps `targetTick` into `[tick + 1, tick + MAX_INPUT_LEAD_TICKS]` (`12` ticks) into a per-player `tickInputs` map (preserving low-FPS batched step spacing), applies the latest `move` immediately with zero queue delay, latches `latchedJump` / `latchedKick` taps so rapid presses between ticks are never lost, and expires held inputs after `INPUT_TIMEOUT_MS = 250` ms if packets stop arriving.
    - Jump and kick use rising-edge detection (`input.jump && !prev.prevJumpInput`) so holding a key never auto-repeats jumps or kicks.
-3. **Authoritative Goal Detection:**
+3. **Simultaneous Deterministic Contact & Goal Detection (`PhysicsWorld.step`, `MatchEngine.stepTick`):**
+   - Evaluates kick impulses for both players symmetrically against the same pre-step ball state and combines simultaneous same-tick kicks deterministically without slot-order priority.
+   - Records a bounded `stateHistory` ring (`MAX_STATE_HISTORY = 32` ticks) and supports `CLIENT_MESSAGES.RESYNC` for immediate full snapshot recovery.
    - Goals are checked only during `PLAYING` (`!goalAwardedThisRound`) when **both** the Rapier goal sensor intersects the ball **and** the entire ball has crossed the goal line (`ball.x + BALL_RADIUS <= PITCH_LEFT_X` or `ball.x - BALL_RADIUS >= PITCH_RIGHT_X`) below the crossbar.
    - Immediately transitions to `GOAL_PAUSE` (`2,000 ms`) so duplicate goals cannot occur, broadcasts `GOAL_SCORED`, and resets player/ball positions after the pause.
-4. **Configurable Snapshot Broadcast (`DEFAULT_SNAPSHOT_RATE_HZ = 30`):**
-   - Runs independently of the 60 Hz simulation ticks (and can be overridden via `SNAPSHOT_RATE_HZ` in `.env`), plus emits immediate snapshots on phase transitions (kickoff, goal, match end).
+4. **Tick-Aligned Snapshot Broadcast (`DEFAULT_SNAPSHOT_RATE_HZ = 30`):**
+   - Runs in lockstep with the 60 Hz simulation ticks via `ticksPerSnapshot` (configurable via `SNAPSHOT_RATE_HZ` in `.env`), plus emits immediate snapshots on phase transitions (kickoff, goal, match end).
 
 ---
 
@@ -132,15 +137,19 @@ sequenceDiagram
     C->>C: Render at display FPS (interpolated at now - 45ms)
 ```
 
+- **Clock Estimation & Low-FPS Resilience (`ClockSync.ts`, `HeadBallScene.ts`):**
+  - `ClockSync` blends `PongMessage` (`serverTick + RTT/2`) and incoming `WorldSnapshot.tick` samples to stamp every `PlayerInputMessage` with an estimated `targetTick`, advancing monotonically independent of client FPS.
+  - Fixed-step simulation catch-up supports up to `6` steps per render frame (`clampedDelta <= 100 ms`) so `15 FPS` clients maintain `1.0x` real-time speed while automatically shedding decorative trail/dust effects below `25 FPS`.
 - **Local Player Prediction (`InputPredictor.ts`):**
   - Runs the exact same `stepPlayerKinematics()` function from `@headball/shared` locally at 60 Hz so your character responds instantaneously to keypresses.
-  - Keeps a bounded history (`MAX_INPUT_HISTORY = 120`) of unacknowledged inputs.
-  - When a snapshot arrives with `ackSeq`, inputs `<= ackSeq` are discarded, state is reset to the server's authoritative player state, and remaining inputs `> ackSeq` are replayed. Any small discrepancy (e.g., from colliding with the opponent) is smoothly damped visually rather than snapped harshly, unless the error exceeds `RECONCILIATION_SNAP_THRESHOLD` (`1.6 m`) or a goal/respawn occurred.
+  - Keeps a bounded history (`MAX_INPUT_HISTORY = 120`) of transmitted unacknowledged inputs.
+  - When a snapshot arrives with `ackSeq`, inputs `<= ackSeq` are discarded, state is reset to the server's authoritative player state, and remaining inputs `> ackSeq` are replayed. Sub-`1.5 cm` errors (`RECONCILIATION_DEADZONE = 0.015 m`) are filtered out to prevent high-ping micro-jitter, moderate discrepancies are smoothly damped visually, and large errors (`> RECONCILIATION_SNAP_THRESHOLD`) or goal/respawn resets snap cleanly.
 - **Remote Player & Ball Interpolation (`SnapshotBuffer.ts`):**
   - Rejects out-of-order snapshots (`tick < lastAcceptedTick`) and clears buffers cleanly on goals, respawns, and reconnects.
-  - Samples the ball and opponent at `nowPerfMs - SNAPSHOT_INTERPOLATION_DELAY_MS` (`45 ms`), linearly interpolating positions/velocities (and shortest-arc angle for ball spin) between two bracketing snapshots, with bounded extrapolation (`MAX_EXTRAPOLATION_MS = 100 ms`) if a packet is briefly delayed.
-- **Transport Adapter & Dev Network Impairment (`ColyseusAdapter.ts`, `NetworkImpairment.ts`):**
+  - Samples the ball and opponent using an adaptive jitter buffer (`45–140 ms`, expanding smoothly from `SNAPSHOT_INTERPOLATION_DELAY_MS` when arrival jitter rises), linearly interpolating positions/velocities (and shortest-arc angle for ball spin) between two bracketing snapshots, with gravity-aware bounded extrapolation (`GRAVITY = 27.0`, `MAX_EXTRAPOLATION_MS = 100 ms`) if a packet is briefly delayed.
+- **Transport Adapter & Endpoint Resolution (`ColyseusAdapter.ts`, `NetworkImpairment.ts`):**
   - All UI and game code talk only to the `GameTransport` interface (`TransportAdapter.ts`), keeping Colyseus swappable.
+  - `resolveEndpoints()` dynamically uses `window.location.origin` and `ws(s)://window.location.host` in production/HTTPS and automatically ignores loopback (`localhost` / `127.0.0.1`) `VITE_*` env values when accessed from a non-loopback host.
   - In dev mode (`import.meta.env.DEV`), the `F3` Debug Overlay exposes live `FPS`, `RTT`, `Server Tick`, `Snapshot Age`, `Reconcile Err`, `Tick Duration`, `Dropped Ticks`, and a **Network Impairment Simulator** (artificial latency, jitter, and snapshot drop percentage) to verify sync resilience.
 
 ---
@@ -150,8 +159,8 @@ sequenceDiagram
 | Setting | Location | Default | Effect |
 |---|---|---|---|
 | `TICK_RATE_HZ` | `.env` / `shared/src/constants.ts` | `60` | Server physics simulation frequency (Hz) |
-| `SNAPSHOT_RATE_HZ` | `.env` / `shared/src/constants.ts` | `30` | World state broadcast frequency (Hz). Set `60` in `.env` for ultra-low-latency LAN |
+| `SNAPSHOT_RATE_HZ` | `.env` / `shared/src/constants.ts` | `30` | Tick-aligned world state broadcast frequency (Hz) |
 | `SNAPSHOT_INTERPOLATION_DELAY_MS` | `shared/src/constants.ts` | `45` ms | Client render buffer behind latest snapshot for ball & opponent |
-| `MAX_EXTRAPOLATION_MS` | `shared/src/constants.ts` | `100` ms | Upper bound on forward velocity prediction when a snapshot is late |
+| `MAX_EXTRAPOLATION_MS` | `shared/src/constants.ts` | `100` ms | Upper bound on gravity-aware forward prediction when a snapshot is late |
 | `MATCH_DURATION_MS` | `.env` / `shared/src/constants.ts` | `90000` ms | Regulation match time |
 | `RECONNECT_GRACE_SECONDS` | `.env` / `shared/src/constants.ts` | `15` s | Grace window before an unexpected disconnect forfeits |
