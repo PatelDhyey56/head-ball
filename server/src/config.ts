@@ -8,6 +8,10 @@ import {
   DEFAULT_WAITING_ROOM_TTL_MS,
 } from '@headball/shared';
 
+// Capture explicit shell/process overrides before dotenv loads root .env
+const shellPortRaw = process.env.BACKEND_PORT ?? process.env.PORT ?? process.env.SERVER_PORT;
+const shellHostRaw = process.env.BACKEND_HOST ?? process.env.HOST;
+
 dotenv.config({ path: fileURLToPath(new URL('../../.env', import.meta.url)) });
 dotenv.config();
 
@@ -29,9 +33,12 @@ export interface ServerConfig {
 }
 
 export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
+  const envPort = shellPortRaw ?? process.env.BACKEND_PORT ?? process.env.PORT ?? process.env.SERVER_PORT;
+  const envHost = shellHostRaw || process.env.BACKEND_HOST || process.env.HOST || '0.0.0.0';
+
   return {
-    port: overrides.port ?? parsePositiveInt(process.env.PORT, 2567),
-    host: overrides.host ?? (process.env.HOST || '0.0.0.0'),
+    port: overrides.port ?? parsePositiveInt(envPort, 2567),
+    host: overrides.host ?? envHost,
     clientOrigin: overrides.clientOrigin ?? (process.env.CLIENT_ORIGIN || '*'),
     tickRateHz: overrides.tickRateHz ?? parsePositiveInt(process.env.TICK_RATE_HZ, DEFAULT_TICK_RATE_HZ),
     snapshotRateHz:

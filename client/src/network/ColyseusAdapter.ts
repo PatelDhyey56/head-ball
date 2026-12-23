@@ -69,12 +69,19 @@ function resolveEndpoints(): { httpUrl: string; wsUrl: string } {
   }
 
   const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
+  const backendPort = import.meta.env.VITE_BACKEND_PORT || '2567';
+  const devPort = import.meta.env.VITE_CLIENT_PORT || '5173';
+  const previewPort = import.meta.env.VITE_PREVIEW_PORT || '4173';
 
-  // In HTTP dev/preview mode on ports 5173/4173, route directly to backend port 2567 on the active host
-  if ((import.meta.env.DEV || port === '5173' || port === '4173') && protocol === 'http:') {
+  // In HTTP dev/preview mode (when not served directly from backendPort), route to configured backendPort
+  if (
+    protocol === 'http:' &&
+    port !== backendPort &&
+    (import.meta.env.DEV || port === devPort || port === previewPort)
+  ) {
     return {
-      httpUrl: `${protocol}//${hostname}:2567`,
-      wsUrl: `${wsProto}//${hostname}:2567`,
+      httpUrl: `${protocol}//${hostname}:${backendPort}`,
+      wsUrl: `${wsProto}//${hostname}:${backendPort}`,
     };
   }
 

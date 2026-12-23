@@ -83,14 +83,15 @@ export const DEFAULT_RECONNECT_GRACE_SECONDS = 15;
 export const DEFAULT_WAITING_ROOM_TTL_MS = 600_000;
 
 // Input & sync bounds
-export const INPUT_TIMEOUT_MS = 400;
+export const INPUT_TIMEOUT_MS = 500;
 export const MAX_INPUT_HISTORY = 120;
-export const MAX_INPUT_LEAD_TICKS = 3;
+export const MAX_INPUT_LEAD_TICKS = 6;
 export const MAX_STATE_HISTORY = 32;
 export const MAX_SNAPSHOT_BUFFER = 32;
 export const SNAPSHOT_INTERPOLATION_DELAY_MS = 45;
 export const MAX_EXTRAPOLATION_MS = 100;
-export const MAX_INPUT_RATE_PER_SEC = 140;
+export const MAX_INPUT_RATE_PER_SEC = 240;
+export const MAX_KICK_REWIND_MS = 180;
 export const RECONCILIATION_DEADZONE = 0.015;
 export const RECONCILIATION_SNAP_THRESHOLD = 1.6;
 

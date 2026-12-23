@@ -405,18 +405,20 @@ export function GameView({
         </div>
 
         <div className="scoreboard" data-testid="scoreboard">
-          <div className="team-score blue">
-            <PlayerLogo slot={0} size={22} className="hud-player-logo" />
+          <div className={`team-score blue ${localSlot === 0 ? 'is-local-team' : ''}`}>
+            <PlayerLogo slot={0} size={26} className="hud-player-logo" />
             <span className="team-name">{p0?.nickname || 'Messi'}</span>
+            {localSlot === 0 && <span className="hud-you-badge">YOU</span>}
             <span className="score-num" data-testid="score-0">{score0}</span>
           </div>
           <div className="match-clock" data-testid="match-timer">
             {formatClock(timeRemainingMs)}
           </div>
-          <div className="team-score red">
+          <div className={`team-score red ${localSlot === 1 ? 'is-local-team' : ''}`}>
             <span className="score-num" data-testid="score-1">{score1}</span>
+            {localSlot === 1 && <span className="hud-you-badge">YOU</span>}
             <span className="team-name">{p1?.nickname || 'Ronaldo'}</span>
-            <PlayerLogo slot={1} size={22} className="hud-player-logo" />
+            <PlayerLogo slot={1} size={26} className="hud-player-logo" />
           </div>
         </div>
 
@@ -534,6 +536,15 @@ export function GameView({
 
         {showTouchControls && phase !== 'ENDED' && !pausedForDisconnect && (
           <TouchControls onChange={setTouchKey} rotated={forceLandscape} />
+        )}
+
+        {!showTouchControls && phase === 'COUNTDOWN' && !pausedForDisconnect && (
+          <div className="controls-hint-bar" aria-hidden="true">
+            <span><kbd>A</kbd>/<kbd>D</kbd> Move</span>
+            <span><kbd>W</kbd> Jump</span>
+            <span><kbd>Space</kbd> Kick</span>
+            <span><kbd>F3</kbd> Debug</span>
+          </div>
         )}
       </div>
     </div>

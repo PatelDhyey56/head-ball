@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { PlayerSlot } from '@headball/shared';
 
 interface PlayerLogoProps {
@@ -8,9 +9,12 @@ interface PlayerLogoProps {
 
 /**
  * Custom procedural SVG LEGO minifigure crests for Messi (Slot 0, M10) and Ronaldo (Slot 1, CR7).
- * Built purely with SVG vectors (no image assets).
+ * Uses unique per-instance gradient IDs so multiple logos on screen never collide.
  */
 export function PlayerLogo({ slot, size = 28, className = '' }: PlayerLogoProps) {
+  const uid = useId().replace(/:/g, '');
+  const gradId = `${slot === 0 ? 'm10' : 'cr7'}-lego-bg-${uid}`;
+
   if (slot === 0) {
     return (
       <svg
@@ -23,15 +27,15 @@ export function PlayerLogo({ slot, size = 28, className = '' }: PlayerLogoProps)
         aria-label="LEGO Messi M10 Logo"
       >
         <defs>
-          <linearGradient id="m10-lego-bg" x1="6" y1="6" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#fbbf24" />
-            <stop offset="100%" stopColor="#d97706" />
+          <linearGradient id={gradId} x1="6" y1="6" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#38bdf8" />
+            <stop offset="100%" stopColor="#1d4ed8" />
           </linearGradient>
         </defs>
         {/* Top LEGO brick stud */}
         <rect x="23" y="2" width="18" height="6" rx="2" fill="#fde047" stroke="#0f172a" strokeWidth="2.2" />
         {/* Badge frame */}
-        <rect x="8" y="7" width="48" height="52" rx="10" fill="url(#m10-lego-bg)" stroke="#0f172a" strokeWidth="2.5" />
+        <rect x="8" y="7" width="48" height="52" rx="10" fill={`url(#${gradId})`} stroke="#0f172a" strokeWidth="2.5" />
         {/* LEGO Messi head */}
         <rect x="21" y="14" width="22" height="19" rx="5" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2" />
         {/* Brown sculpted LEGO hair */}
@@ -75,15 +79,15 @@ export function PlayerLogo({ slot, size = 28, className = '' }: PlayerLogoProps)
       aria-label="LEGO Ronaldo CR7 Logo"
     >
       <defs>
-        <linearGradient id="cr7-lego-bg" x1="6" y1="6" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#fbbf24" />
-          <stop offset="100%" stopColor="#b45309" />
+        <linearGradient id={gradId} x1="6" y1="6" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#f87171" />
+          <stop offset="100%" stopColor="#991b1b" />
         </linearGradient>
       </defs>
       {/* Top LEGO brick stud */}
       <rect x="23" y="2" width="18" height="6" rx="2" fill="#fde047" stroke="#0f172a" strokeWidth="2.2" />
       {/* Badge frame */}
-      <rect x="8" y="7" width="48" height="52" rx="10" fill="url(#cr7-lego-bg)" stroke="#0f172a" strokeWidth="2.5" />
+      <rect x="8" y="7" width="48" height="52" rx="10" fill={`url(#${gradId})`} stroke="#0f172a" strokeWidth="2.5" />
       {/* LEGO Ronaldo head */}
       <rect x="21" y="14" width="22" height="19" rx="5" fill="#e5b28a" stroke="#0f172a" strokeWidth="2" />
       {/* Sleek black LEGO hair with signature razor side-part line */}
@@ -99,6 +103,7 @@ export function PlayerLogo({ slot, size = 28, className = '' }: PlayerLogoProps)
       <rect x="27" y="33" width="10" height="3" fill="#e5b28a" />
       <path d="M18 35H46L50 56H14L18 35Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2" />
       <path d="M15 55L47 39L49 55H15Z" fill="#15803d" />
+      <path d="M18 35H46L50 56H14L18 35Z" fill="none" stroke="#0f172a" strokeWidth="2" />
       <rect x="21" y="35" width="22" height="3" fill="#7f1d1d" />
       <text
         x="32"
@@ -116,120 +121,115 @@ export function PlayerLogo({ slot, size = 28, className = '' }: PlayerLogoProps)
 }
 
 /**
- * Pure inline SVG recreation of the side-by-side Messi (Argentina #10) & Ronaldo (Portugal)
- * golden backdrop composition rendered as bespoke LEGO Minifigures (zero external images).
+ * Pure inline SVG rivalry poster for LEGO Messi (#10) vs LEGO Ronaldo (#7)
+ * with properly joined shoulders, arms, and stadium backdrop.
  */
 export function LegoRivalryPoster() {
+  const uid = useId().replace(/:/g, '');
+  const bgId = `poster-bg-${uid}`;
+  const shineId = `plastic-shine-${uid}`;
+
   return (
     <div className="lego-poster-wrap" aria-label="LEGO Messi vs LEGO Ronaldo Rivalry Illustration">
       <svg
-        viewBox="0 0 460 206"
+        viewBox="0 0 460 212"
+        preserveAspectRatio="xMidYMid meet"
         className="lego-poster-svg"
         xmlns="http://www.w3.org/2000/svg"
         role="img"
       >
         <defs>
-          <linearGradient id="poster-gold-bg" x1="0" y1="0" x2="460" y2="206" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#f59e0b" />
-            <stop offset="50%" stopColor="#fbbf24" />
-            <stop offset="100%" stopColor="#d97706" />
+          <linearGradient id={bgId} x1="0" y1="0" x2="460" y2="212" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.22" />
+            <stop offset="28%" stopColor="#f59e0b" />
+            <stop offset="72%" stopColor="#fbbf24" />
+            <stop offset="100%" stopColor="#dc2626" stopOpacity="0.88" />
           </linearGradient>
-          <linearGradient id="plastic-shine" x1="0" y1="0" x2="1" y2="0">
+          <linearGradient id={shineId} x1="0" y1="0" x2="1" y2="0">
             <stop offset="0%" stopColor="#ffffff" stopOpacity="0.34" />
             <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
           </linearGradient>
         </defs>
 
-        {/* Golden backdrop matching reference composition + subtle LEGO stud pattern */}
-        <rect x="2" y="2" width="456" height="202" rx="16" fill="url(#poster-gold-bg)" stroke="#fde047" strokeWidth="2.5" />
-        <g fill="#f59e0b" opacity="0.45">
+        {/* Stadium golden-arena backdrop + subtle LEGO stud pattern */}
+        <rect x="2" y="2" width="456" height="208" rx="16" fill="#0f172a" />
+        <rect x="2" y="2" width="456" height="208" rx="16" fill={`url(#${bgId})`} stroke="#fde047" strokeWidth="2.5" />
+        <g fill="#fde047" opacity="0.22">
           <circle cx="38" cy="28" r="10" />
-          <circle cx="88" cy="28" r="10" />
-          <circle cx="372" cy="28" r="10" />
+          <circle cx="84" cy="28" r="10" />
+          <circle cx="376" cy="28" r="10" />
           <circle cx="422" cy="28" r="10" />
-          <circle cx="38" cy="176" r="10" />
-          <circle cx="422" cy="176" r="10" />
+          <circle cx="38" cy="180" r="10" />
+          <circle cx="422" cy="180" r="10" />
         </g>
 
-        {/* Soft floor shadows */}
-        <ellipse cx="145" cy="174" rx="52" ry="7" fill="#78350f" opacity="0.28" />
-        <ellipse cx="315" cy="174" rx="56" ry="7" fill="#78350f" opacity="0.3" />
+        {/* Floor shadows */}
+        <ellipse cx="142" cy="174" rx="54" ry="7" fill="#0f172a" opacity="0.3" />
+        <ellipse cx="318" cy="174" rx="54" ry="7" fill="#0f172a" opacity="0.3" />
 
-        {/* === LEFT: LEGO MESSI (Argentina White & Sky-Blue #10, Brown Beard, Black Stripes) === */}
-        <g transform="translate(145, 13)">
-          {/* Top LEGO Stud */}
+        {/* === LEFT: LEGO MESSI (Argentina White & Sky-Blue #10) === */}
+        <g transform="translate(142, 14)">
           <rect x="-13" y="0" width="26" height="10" rx="3" fill="#fde047" stroke="#0f172a" strokeWidth="2.4" />
-          {/* Sculpted Brown LEGO Hair */}
           <path d="M-30 22C-30 10 -20 6 0 6C20 6 30 10 30 22V29H-30V22Z" fill="#3e2723" stroke="#0f172a" strokeWidth="2.5" />
           <path d="M-16 10C-4 2 14 4 23 13" stroke="#5d4037" strokeWidth="3" strokeLinecap="round" fill="none" />
-          {/* Cylindrical LEGO Head */}
           <rect x="-28" y="21" width="56" height="47" rx="12" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.5" />
-          <rect x="-23" y="25" width="9" height="39" rx="4" fill="url(#plastic-shine)" />
-          {/* Printed LEGO Messi Beard & Mustache */}
+          <rect x="-23" y="25" width="9" height="39" rx="4" fill={`url(#${shineId})`} />
           <path d="M-26 49H26V57C26 64 17 67 0 67C-17 67 -26 64 -26 57V49Z" fill="#4e342e" />
           <rect x="-11" y="51" width="22" height="11" rx="4" fill="#f3c6a5" />
           <rect x="-10" y="48.5" width="20" height="4.5" rx="2" fill="#4e342e" />
           <path d="M-7 56.5H7" stroke="#0f172a" strokeWidth="2.4" strokeLinecap="round" />
-          {/* Printed Brows & LEGO Eyes */}
           <path d="M-18 35L-7 36" stroke="#3e2723" strokeWidth="2.8" strokeLinecap="round" />
           <path d="M7 36L18 35" stroke="#3e2723" strokeWidth="2.8" strokeLinecap="round" />
           <circle cx="-12" cy="41.5" r="4.3" fill="#0f172a" />
           <circle cx="12" cy="41.5" r="4.3" fill="#0f172a" />
           <circle cx="-10.8" cy="40" r="1.6" fill="#ffffff" />
           <circle cx="13.2" cy="40" r="1.6" fill="#ffffff" />
-          {/* Cylindrical Neck */}
           <rect x="-11" y="68" width="22" height="8" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
 
-          {/* Left Arm + Black Sleeve Stripes + LEGO C-Claw Hand */}
-          <path d="M-36 79L-53 112L-41 118L-27 89Z" fill="#f8fafc" stroke="#0f172a" strokeWidth="2.4" />
-          <path d="M-35 81L-45 100" stroke="#0f172a" strokeWidth="3.2" strokeLinecap="round" />
-          <rect x="-53" y="110" width="12" height="15" rx="4" transform="rotate(24 -47 117)" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
-          <path d="M-54 126A7 7 0 1 0 -41 128" stroke="#f3c6a5" strokeWidth="5.5" strokeLinecap="round" fill="none" />
-          <path d="M-54 126A7 7 0 1 0 -41 128" stroke="#0f172a" strokeWidth="1.8" strokeLinecap="round" fill="none" />
+          {/* Left Arm connected cleanly to torso shoulder */}
+          <path d="M-29 77L-49 111L-38 117L-24 89Z" fill="#f8fafc" stroke="#0f172a" strokeWidth="2.4" />
+          <path d="M-31 82L-42 103" stroke="#0f172a" strokeWidth="3" strokeLinecap="round" />
+          <rect x="-50" y="110" width="11" height="13" rx="4" transform="rotate(24 -44 116)" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
+          <circle cx="-48" cy="127" r="6" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
+          <circle cx="-48" cy="127" r="2.5" fill="#0f172a" opacity="0.25" />
 
-          {/* Right Arm */}
-          <path d="M36 79L53 112L41 118L27 89Z" fill="#f8fafc" stroke="#0f172a" strokeWidth="2.4" />
-          <path d="M35 81L45 100" stroke="#0f172a" strokeWidth="3.2" strokeLinecap="round" />
-          <rect x="41" y="110" width="12" height="15" rx="4" transform="rotate(-24 47 117)" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
-          <path d="M41 128A7 7 0 1 0 54 126" stroke="#f3c6a5" strokeWidth="5.5" strokeLinecap="round" fill="none" />
-          <path d="M41 128A7 7 0 1 0 54 126" stroke="#0f172a" strokeWidth="1.8" strokeLinecap="round" fill="none" />
+          {/* Right Arm connected cleanly to torso shoulder */}
+          <path d="M29 77L49 111L38 117L24 89Z" fill="#f8fafc" stroke="#0f172a" strokeWidth="2.4" />
+          <path d="M31 82L42 103" stroke="#0f172a" strokeWidth="3" strokeLinecap="round" />
+          <rect x="39" y="110" width="11" height="13" rx="4" transform="rotate(-24 44 116)" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
+          <circle cx="48" cy="127" r="6" fill="#f3c6a5" stroke="#0f172a" strokeWidth="2.2" />
+          <circle cx="48" cy="127" r="2.5" fill="#0f172a" opacity="0.25" />
 
-          {/* Classic LEGO Trapezoid Argentina Torso */}
+          {/* Argentina Torso */}
           <path d="M-29 74H29L39 144H-39L-29 74Z" fill="#f8fafc" stroke="#0f172a" strokeWidth="2.6" />
           <path d="M-25 75H-13V143H-28L-25 75Z" fill="#38bdf8" />
           <rect x="-6" y="75" width="12" height="68" fill="#38bdf8" />
           <path d="M13 75H25L28 143H13V75Z" fill="#38bdf8" />
-          {/* Black crewneck & shoulder stripe details */}
+          <path d="M-29 74H29L39 144H-39L-29 74Z" fill="none" stroke="#0f172a" strokeWidth="2.6" />
           <path d="M-16 74C-10 81 10 81 16 74" stroke="#0f172a" strokeWidth="4.5" fill="none" />
-          {/* Chest logos + bold 10 */}
           <path d="M-20 96L-12 96L-16 90Z" fill="#0f172a" />
           <rect x="11" y="88" width="10" height="12" rx="3" fill="#fde047" stroke="#0f172a" strokeWidth="1.5" />
           <text x="0" y="131" textAnchor="middle" fill="#0f172a" fontSize="29" fontWeight="900" fontFamily="system-ui, sans-serif">
             10
           </text>
-          {/* Hip bar */}
           <rect x="-37" y="144" width="74" height="14" rx="3" fill="#0f172a" stroke="#0f172a" strokeWidth="2" />
         </g>
 
         {/* Center VS Badge */}
-        <g transform="translate(230, 108)">
-          <circle cx="0" cy="0" r="18" fill="#0f172a" stroke="#fde047" strokeWidth="2.5" />
-          <text x="0" y="5" textAnchor="middle" fill="#fde047" fontSize="13" fontWeight="900" fontFamily="system-ui, sans-serif">
+        <g transform="translate(230, 106)">
+          <circle cx="0" cy="0" r="20" fill="#0f172a" stroke="#fde047" strokeWidth="2.5" />
+          <text x="0" y="5" textAnchor="middle" fill="#fde047" fontSize="14" fontWeight="900" fontFamily="system-ui, sans-serif">
             VS
           </text>
         </g>
 
-        {/* === RIGHT: LEGO RONALDO (Portugal Crimson & Green Kit, Crossed Arms, Razor Side-Part Hair) === */}
-        <g transform="translate(315, 14)">
-          {/* Top LEGO Stud */}
+        {/* === RIGHT: LEGO RONALDO (Portugal Crimson & Green Kit) === */}
+        <g transform="translate(318, 14)">
           <rect x="-13" y="0" width="26" height="10" rx="3" fill="#fde047" stroke="#0f172a" strokeWidth="2.4" />
-          {/* Sleek Black LEGO Hairpiece with Diagonal Side-Part Groove */}
           <path d="M-30 22C-30 9 -19 5 0 5C19 5 30 10 30 22V28H-30V22Z" fill="#171717" stroke="#0f172a" strokeWidth="2.5" />
           <line x1="-22" y1="16" x2="10" y2="12" stroke="#e4e4e7" strokeWidth="2.2" strokeLinecap="round" />
-          {/* Cylindrical LEGO Head */}
           <rect x="-28" y="21" width="56" height="47" rx="12" fill="#e5b28a" stroke="#0f172a" strokeWidth="2.5" />
-          <rect x="-23" y="25" width="9" height="39" rx="4" fill="url(#plastic-shine)" />
-          {/* Focused Sharp Brows, Clean-Shaven Jaw & Glossy LEGO Eyes */}
+          <rect x="-23" y="25" width="9" height="39" rx="4" fill={`url(#${shineId})`} />
           <path d="M-19 36L-7 34" stroke="#171717" strokeWidth="3.1" strokeLinecap="round" />
           <path d="M7 34L19 36" stroke="#171717" strokeWidth="3.1" strokeLinecap="round" />
           <circle cx="-12" cy="42" r="4.3" fill="#0f172a" />
@@ -237,41 +237,37 @@ export function LegoRivalryPoster() {
           <circle cx="-10.8" cy="40.5" r="1.6" fill="#ffffff" />
           <circle cx="13.2" cy="40.5" r="1.6" fill="#ffffff" />
           <path d="M-8 56L8 55" stroke="#0f172a" strokeWidth="2.5" strokeLinecap="round" />
-          {/* Cylindrical Neck */}
           <rect x="-11" y="68" width="22" height="8" fill="#e5b28a" stroke="#0f172a" strokeWidth="2.2" />
 
-          {/* Classic LEGO Trapezoid Portugal Torso (Crimson Red + Diagonal Emerald Green Sash) */}
+          {/* Portugal Torso */}
           <path d="M-29 74H29L39 144H-39L-29 74Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2.6" />
           <path d="M-36 143L33 88L38 143H-36Z" fill="#15803d" />
           <path d="M-29 74H29L39 144H-39L-29 74Z" fill="none" stroke="#0f172a" strokeWidth="2.6" />
-          {/* Crew neck + Gold Swoosh + Portugal Crest */}
           <path d="M-16 74C-10 81 10 81 16 74" stroke="#7f1d1d" strokeWidth="4.5" fill="none" />
           <path d="M-21 95L-11 91L-17 98Z" fill="#fde047" />
           <rect x="9" y="88" width="11" height="13" rx="3" fill="#f8fafc" stroke="#15803d" strokeWidth="1.8" />
           <circle cx="14.5" cy="94.5" r="2.6" fill="#dc2626" />
 
-          {/* Ronaldo's Signature Crossed-Arms Pose with LEGO Sleeves & C-Hands */}
-          <path d="M-31 79L-48 112L-33 119L-21 92Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2.3" />
-          <path d="M-46 108L-34 114" stroke="#15803d" strokeWidth="4" />
-          <path d="M31 79L48 112L33 119L21 92Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2.3" />
-          <path d="M34 114L46 108" stroke="#15803d" strokeWidth="4" />
-          {/* Folded LEGO Forearms across chest */}
+          {/* Crossed-arms Pose connected cleanly at shoulders */}
+          <path d="M-29 77L-47 111L-33 118L-21 92Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2.3" />
+          <path d="M-45 107L-34 113" stroke="#15803d" strokeWidth="4" />
+          <path d="M29 77L47 111L33 118L21 92Z" fill="#dc2626" stroke="#0f172a" strokeWidth="2.3" />
+          <path d="M34 113L45 107" stroke="#15803d" strokeWidth="4" />
           <rect x="-38" y="114" width="48" height="13" rx="6" fill="#e5b28a" stroke="#0f172a" strokeWidth="2.3" />
           <rect x="-12" y="121" width="50" height="13" rx="6" fill="#e5b28a" stroke="#0f172a" strokeWidth="2.3" />
           <circle cx="-36" cy="121" r="4.5" fill="#e5b28a" stroke="#0f172a" strokeWidth="2" />
           <circle cx="36" cy="127" r="4.5" fill="#e5b28a" stroke="#0f172a" strokeWidth="2" />
-          {/* Hip bar */}
           <rect x="-37" y="144" width="74" height="14" rx="3" fill="#7f1d1d" stroke="#0f172a" strokeWidth="2" />
         </g>
 
         {/* Bottom Caption Labels */}
         <g fontFamily="system-ui, -apple-system, sans-serif" fontWeight="900" fontSize="10.5">
-          <rect x="90" y="180" width="110" height="18" rx="9" fill="#0f172a" stroke="#38bdf8" strokeWidth="1.5" />
-          <text x="145" y="192.5" textAnchor="middle" fill="#bae6fd">
+          <rect x="87" y="182" width="110" height="20" rx="10" fill="#0f172a" stroke="#38bdf8" strokeWidth="1.6" />
+          <text x="142" y="195.5" textAnchor="middle" fill="#bae6fd">
             LEGO MESSI #10
           </text>
-          <rect x="258" y="180" width="114" height="18" rx="9" fill="#0f172a" stroke="#f87171" strokeWidth="1.5" />
-          <text x="315" y="192.5" textAnchor="middle" fill="#fecaca">
+          <rect x="261" y="182" width="114" height="20" rx="10" fill="#0f172a" stroke="#f87171" strokeWidth="1.6" />
+          <text x="318" y="195.5" textAnchor="middle" fill="#fecaca">
             LEGO RONALDO #7
           </text>
         </g>

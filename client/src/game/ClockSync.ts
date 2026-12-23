@@ -28,13 +28,15 @@ export class ClockSync {
 
   onPong(pong: PongMessage, nowPerfMs: number): number {
     const sampleRtt = Math.max(0, Math.round(nowPerfMs - pong.clientTime));
+    const prevRtt = this.rttMs;
     if (this.rttMs === 0) {
       this.rttMs = sampleRtt;
       this.jitterMs = 0;
     } else {
       const diff = Math.abs(sampleRtt - this.rttMs);
-      this.jitterMs = this.jitterMs * 0.8 + Math.min(200, diff) * 0.2;
-      this.rttMs = Math.round(this.rttMs * 0.7 + sampleRtt * 0.3);
+      const rttAlpha = diff > 40 ? 0.5 : 0.3;
+      this.jitterMs = this.jitterMs * 0.78 + Math.min(200, diff) * 0.22;
+      this.rttMs = Math.round(this.rttMs * (1 - rttAlpha) + sampleRtt * rttAlpha);
     }
 
     // One-way delay approximation (~RTT / 2) puts our estimate at the current server tick
@@ -52,8 +54,9 @@ export class ClockSync {
         this.anchorTick = targetAnchorTick;
         this.anchorPerfMs = nowPerfMs;
       } else {
-        // Blend slowly toward lower-RTT pong clock estimate to prevent sudden tick jumps
-        const alpha = sampleRtt <= this.rttMs + 5 ? 0.35 : 0.12;
+        // Blend faster when RTT shifts sharply or sample is clean, preventing laggy clock adaptation
+        const rttStep = Math.abs(sampleRtt - prevRtt);
+        const alpha = rttStep > 40 ? 0.45 : sampleRtt <= this.rttMs + 5 ? 0.35 : 0.15;
         this.anchorTick = predictedNow + drift * alpha;
         this.anchorPerfMs = nowPerfMs;
       }
@@ -87,6 +90,15 @@ export class ClockSync {
   estimateServerTick(nowPerfMs: number): number | undefined {
     if (!this.hasAnchor) return undefined;
     return Math.max(0, Math.round(this.estimateTickFloat(nowPerfMs)));
+  }
+
+  /**
+   * Estimates the server tick at which an input packet sent at `nowPerfMs` will arrive.
+   */
+  estimateArrivalTick(nowPerfMs: number): number | undefined {
+    if (!this.hasAnchor) return undefined;
+    const oneWayTicks = (this.rttMs * 0.5) / this.tickDtMs;
+    return Math.max(0, Math.round(this.estimateTickFloat(nowPerfMs) + oneWayTicks));
   }
 
   getRttMs(): number {

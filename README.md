@@ -21,9 +21,14 @@ npm run build:shared
 npm run dev
 ```
 
-This starts:
-- Colyseus + HTTP server on `http://localhost:2567`
-- Vite dev client on `http://localhost:5173`
+This starts (using `BACKEND_PORT` / `FRONTEND_PORT` from root `.env` or your shell environment):
+- **Backend** (Colyseus + HTTP server) on `http://localhost:2567` (`BACKEND_PORT`, or `PORT`)
+- **Frontend** (Vite dev server) on `http://localhost:5173` (`FRONTEND_PORT`, or `VITE_PORT`)
+
+You can also pass custom ports directly when running:
+```bash
+BACKEND_PORT=3001 FRONTEND_PORT=5180 npm run dev
+```
 
 ### Playing with Two Browser Tabs or Devices
 
@@ -53,9 +58,9 @@ This starts:
 2. Start the server and Vite dev client with LAN access enabled (`vite` already passes `host: true`, and the server binds `0.0.0.0:2567`).
 3. On the second device / phone browser, open:
    ```text
-   http://192.168.1.42:5173
+   http://192.168.1.42:5173   # replace 5173 with your FRONTEND_PORT if customized
    ```
-   The client automatically routes WebSocket and HTTP API calls to `window.location.hostname:2567` in dev mode. Alternatively, set `VITE_SERVER_URL=http://192.168.1.42:2567` and `VITE_WS_URL=ws://192.168.1.42:2567` in `.env` before building.
+   The client automatically routes WebSocket and HTTP API calls to `window.location.hostname:<BACKEND_PORT>` (default `2567`) in dev/preview mode. Alternatively, set `VITE_SERVER_URL=http://192.168.1.42:2567` and `VITE_WS_URL=ws://192.168.1.42:2567` in `.env` before building.
 
 ## Testing, Typechecking & Load Test
 

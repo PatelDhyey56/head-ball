@@ -13,6 +13,7 @@ export interface PlayerInputMessage {
   kick: boolean;
   clientTime: number;
   targetTick?: number;
+  viewTick?: number;
 }
 
 export interface PlayerSnapshot {

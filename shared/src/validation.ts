@@ -53,6 +53,20 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     targetTick = rawTargetTick;
   }
 
+  const rawViewTick = candidate.viewTick;
+  let viewTick: number | undefined;
+  if (rawViewTick !== undefined) {
+    if (
+      typeof rawViewTick !== 'number' ||
+      !Number.isInteger(rawViewTick) ||
+      rawViewTick < 0 ||
+      rawViewTick > 10_000_000
+    ) {
+      return null;
+    }
+    viewTick = rawViewTick;
+  }
+
   return {
     seq,
     move: move as MoveDirection,
@@ -60,5 +74,6 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     kick,
     clientTime,
     ...(targetTick !== undefined ? { targetTick } : {}),
+    ...(viewTick !== undefined ? { viewTick } : {}),
   };
 }

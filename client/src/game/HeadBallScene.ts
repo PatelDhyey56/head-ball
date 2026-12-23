@@ -175,6 +175,7 @@ export class HeadBallScene extends Phaser.Scene {
   private celebrationCounters: [number, number] = [0, 0];
   private celebrationStartMs = 0;
   private celebrationEndMs = 0;
+  private pendingEvents: Array<{ event: ServerEvent; queuedAtPerfMs: number }> = [];
 
   private boundKeyDown!: (e: KeyboardEvent) => void;
   private boundKeyUp!: (e: KeyboardEvent) => void;
@@ -209,6 +210,7 @@ export class HeadBallScene extends Phaser.Scene {
     this.predictor.reset(this.localSlot);
     this.snapshotBuffer.reset();
     this.clockSync.reset();
+    this.pendingEvents = [];
   }
 
   setTickRateHz(hz: number): void {
@@ -217,6 +219,7 @@ export class HeadBallScene extends Phaser.Scene {
     this.fixedStepMs = 1000 / this.tickRateHz;
     this.predictor.setTickRateHz(this.tickRateHz);
     this.clockSync.setTickRateHz(this.tickRateHz);
+    this.snapshotBuffer.setTickRateHz(this.tickRateHz);
   }
 
   setSnapshotRateHz(hz: number): void {
@@ -298,7 +301,8 @@ export class HeadBallScene extends Phaser.Scene {
 
     const canControl = this.currentPhase === 'PLAYING' && !this.pausedForDisconnect;
     const remoteSlot = getRemoteSlot(this.localSlot);
-    const baseTargetTick = this.clockSync.estimateServerTick(nowPerf);
+    const baseTargetTick = this.clockSync.estimateArrivalTick(nowPerf);
+    const viewTick = this.snapshotBuffer.getRenderTick(nowPerf);
 
     // Fixed-step simulation input & local prediction loop (supports down to ~10-15 FPS without slowing down)
     this.inputAccumulatorMs += clampedDelta;
@@ -317,7 +321,13 @@ export class HeadBallScene extends Phaser.Scene {
       this.latchedKickTap = false;
 
       if (canControl && this.bridge) {
-        const msg = this.predictor.stepLocalInput({ move, jump, kick }, nowPerf, true, targetTick);
+        const msg = this.predictor.stepLocalInput(
+          { move, jump, kick },
+          nowPerf,
+          true,
+          targetTick,
+          viewTick
+        );
         if (msg) {
           this.bridge.transport.sendInput(msg);
         }
@@ -335,6 +345,9 @@ export class HeadBallScene extends Phaser.Scene {
     const by = ball.y * PIXELS_PER_METER;
     this.ballContainer.setPosition(bx, by);
     this.ballContainer.setRotation(ball.angle);
+
+    // Dispatch buffered gameplay events once interpolated visuals reach their tick
+    this.flushPendingEvents(sampled.renderTick, nowPerf);
 
     // Update local player visual from predictor (when playing) or snapshot (when waiting/countdown/paused)
     const localSnap = sampled.players[this.localSlot];
@@ -453,15 +466,20 @@ export class HeadBallScene extends Phaser.Scene {
     this.currentPhase = snapshot.phase;
     this.pausedForDisconnect = snapshot.pausedForDisconnect;
     this.clockSync.onSnapshotTick(snapshot.tick, nowPerf);
+    this.snapshotBuffer.setNetworkStats(this.currentRttMs, this.clockSync.getJitterMs());
 
     const phaseReset =
       (prevPhase !== 'PLAYING' && snapshot.phase === 'PLAYING') ||
       (prevPhase === 'GOAL_PAUSE' && snapshot.phase === 'PLAYING') ||
-      (prevPaused && !snapshot.pausedForDisconnect) ||
-      (prevTick > 0 && snapshot.tick - prevTick > 30);
+      (prevPaused && !snapshot.pausedForDisconnect);
+    const largeSnapshotGap = prevTick > 0 && snapshot.tick - prevTick > 60;
+
+    if (phaseReset || largeSnapshotGap) {
+      this.snapshotBuffer.reset(snapshot, nowPerf);
+    }
 
     if (phaseReset) {
-      this.snapshotBuffer.reset(snapshot, nowPerf);
+      this.pendingEvents = [];
       this.celebrationSlot = null;
       this.activeCelebration = null;
       this.celebrationEndMs = 0;
@@ -481,6 +499,43 @@ export class HeadBallScene extends Phaser.Scene {
   }
 
   onServerEvent(event: ServerEvent): void {
+    if (!this.bridge) return;
+    if (event.type === 'MATCH_STARTED' || event.type === 'MATCH_ENDED') {
+      this.dispatchServerEvent(event);
+      return;
+    }
+
+    const nowPerf = performance.now();
+    const renderTick = this.snapshotBuffer.getRenderTick(nowPerf);
+    if (renderTick === undefined || renderTick >= event.tick) {
+      this.dispatchServerEvent(event);
+    } else {
+      this.pendingEvents.push({ event, queuedAtPerfMs: nowPerf });
+      if (this.pendingEvents.length > 32) {
+        const oldest = this.pendingEvents.shift();
+        if (oldest) this.dispatchServerEvent(oldest.event);
+      }
+    }
+  }
+
+  private flushPendingEvents(renderTick: number, nowPerf: number): void {
+    if (this.pendingEvents.length === 0) return;
+    const remaining: Array<{ event: ServerEvent; queuedAtPerfMs: number }> = [];
+    for (const item of this.pendingEvents) {
+      if (
+        item.event.tick <= renderTick ||
+        nowPerf - item.queuedAtPerfMs >= 220 ||
+        this.currentPhase === 'ENDED'
+      ) {
+        this.dispatchServerEvent(item.event);
+      } else {
+        remaining.push(item);
+      }
+    }
+    this.pendingEvents = remaining;
+  }
+
+  private dispatchServerEvent(event: ServerEvent): void {
     if (!this.bridge) return;
     const isNew = this.bridge.sound.handleServerEvent(event);
     if (!isNew || !this.ballContainer || !this.kickFlashCircle) return;
@@ -524,6 +579,7 @@ export class HeadBallScene extends Phaser.Scene {
 
   onPong(pong: PongMessage): void {
     this.currentRttMs = this.clockSync.onPong(pong, performance.now());
+    this.snapshotBuffer.setNetworkStats(this.currentRttMs, this.clockSync.getJitterMs());
   }
 
   onRttSample(rttMs: number): void {

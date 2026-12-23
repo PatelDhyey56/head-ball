@@ -136,6 +136,9 @@ export function stepPlayerKinematics(
       y = floorY;
       if (vy > 0) vy = 0;
       grounded = true;
+    } else if (y >= floorY - 0.025 && vy >= -0.35) {
+      // Match Rapier physics ground skin tolerance so client prediction stays in lockstep
+      grounded = true;
     } else {
       grounded = false;
     }

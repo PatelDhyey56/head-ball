@@ -103,15 +103,20 @@ export function App() {
     practiceTransport.setHandlers(handlers);
   }, [colyseusTransport, practiceTransport]);
 
-  // Measure RTT immediately on join and every 1000ms while connected
+  // Measure RTT immediately on join and every 500ms while connected
   useEffect(() => {
     if (!sessionId) return;
     activeTransport.sendPing(performance.now());
     const interval = window.setInterval(() => {
       activeTransport.sendPing(performance.now());
-    }, 1000);
+    }, 500);
     return () => window.clearInterval(interval);
   }, [sessionId, activeTransport]);
+
+  const handleNicknameChange = (nextNickname: string) => {
+    setSavedNickname(nextNickname);
+    saveNickname(nextNickname);
+  };
 
   const handleStartPractice = (
     nickname: string,
@@ -216,6 +221,7 @@ export function App() {
         error={error}
         storedReconnectCode={storedReconnect?.roomCode ?? null}
         clientConfig={clientConfig}
+        onNicknameChange={handleNicknameChange}
         onUpdateClientConfig={(patch) => setClientConfig((prev) => ({ ...prev, ...patch }))}
         onStartPractice={handleStartPractice}
         onCreateRoom={handleCreateRoom}

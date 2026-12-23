@@ -18,6 +18,7 @@ import {
   GOAL_TOP_Y,
   GRAVITY,
   GROUND_Y,
+  KICK_RANGE,
   LEFT_ARENA_WALL_X,
   PITCH_LEFT_X,
   PITCH_RIGHT_X,
@@ -62,6 +63,7 @@ export interface PhysicsInputCommand {
   move: -1 | 0 | 1;
   jump: boolean;
   kick: boolean;
+  viewTick?: number;
 }
 
 export class PhysicsWorld {
@@ -307,7 +309,11 @@ export class PhysicsWorld {
     p.kinematics.grounded = y >= PLAYER_SPAWN_Y - 0.03;
   }
 
-  step(inputs: [PhysicsInputCommand, PhysicsInputCommand], checkGoals: boolean): PhysicsStepOutput {
+  step(
+    inputs: [PhysicsInputCommand, PhysicsInputCommand],
+    checkGoals: boolean,
+    resolveLagCompensatedBall?: (viewTick: number) => { x: number; y: number } | null
+  ): PhysicsStepOutput {
     const jumpedSlots: PlayerSlot[] = [];
     const kickedSlots: Array<{ slot: PlayerSlot; power: number }> = [];
     const ballPosSnapshot = this.ballBody.translation();
@@ -344,13 +350,28 @@ export class PhysicsWorld {
       }
 
       if (stepRes.kicked) {
-        const kick = computeKickImpulse(
+        let kick = computeKickImpulse(
           pos.x,
           pos.y,
           stepRes.state.facing,
           ballPosSnapshot.x,
           ballPosSnapshot.y
         );
+        if (!kick.inRange && inputs[slot].viewTick !== undefined && resolveLagCompensatedBall) {
+          const histBall = resolveLagCompensatedBall(inputs[slot].viewTick!);
+          if (histBall) {
+            const currentDist = Math.hypot(ballPosSnapshot.x - pos.x, ballPosSnapshot.y - pos.y);
+            if (currentDist <= KICK_RANGE * 2.2) {
+              kick = computeKickImpulse(
+                pos.x,
+                pos.y,
+                stepRes.state.facing,
+                histBall.x,
+                histBall.y
+              );
+            }
+          }
+        }
         if (kick.inRange) {
           pendingKicks.push({
             slot,

@@ -74,29 +74,37 @@ export function LobbyScreen({
   const renderSlotCard = (slot: 0 | 1, player: typeof player0) => {
     const isLocal = player?.sessionId === localSessionId;
     const teamLabel = slot === 0 ? 'BLUE • MESSI #10' : 'RED • RONALDO #7';
+    const goalSideLabel = slot === 0 ? 'Defends Left Goal' : 'Defends Right Goal';
     const teamClass = slot === 0 ? 'slot-blue' : 'slot-red';
 
     return (
-      <div className={`player-slot-card ${teamClass} ${player ? '' : 'slot-empty'}`}>
+      <div className={`player-slot-card ${teamClass} ${player ? '' : 'slot-empty'} ${isLocal ? 'slot-is-you' : ''}`}>
         <div className="slot-header-row">
-          <PlayerLogo slot={slot} size={26} />
-          <div className="slot-team">{teamLabel}</div>
+          <PlayerLogo slot={slot} size={40} />
+          <div className="slot-team-meta">
+            <div className="slot-team">{teamLabel}</div>
+            <div className="slot-goal-side">{goalSideLabel}</div>
+          </div>
         </div>
         {player ? (
-          <>
+          <div className="slot-player-footer">
             <div className="slot-name">
-              {player.nickname} {isLocal && <span className="you-tag">YOU</span>}
+              <span className="slot-name-text">{player.nickname}</span>
+              {isLocal && <span className="you-tag">YOU</span>}
             </div>
             <div className={`ready-badge ${player.ready ? 'ready-yes' : 'ready-no'}`}>
               {player.ready ? 'READY' : 'NOT READY'}
             </div>
-          </>
+          </div>
         ) : (
-          <div className="slot-waiting">Waiting for opponent...</div>
+          <div className="slot-waiting">Waiting for opponent to join...</div>
         )}
       </div>
     );
   };
+
+  const joinedCount = roomState.players.length;
+  const readyCount = roomState.players.filter((p) => p.ready).length;
 
   return (
     <div className="screen-center">
@@ -107,7 +115,7 @@ export function LobbyScreen({
               MATCH LOBBY • {roomState.tickRateHz} Hz TICK • {roomState.snapshotRateHz} Hz SNAP •{' '}
               {Math.round(roomState.timeRemainingMs / 1000)}s
             </span>
-            <h1>Invite Opponent</h1>
+            <h1>Pre-Match Lobby</h1>
           </div>
           <div className="lobby-top-actions">
             <span
@@ -130,21 +138,33 @@ export function LobbyScreen({
           </div>
         </div>
 
+        <div className="lobby-steps-bar" aria-label="Match Setup Steps">
+          <span className={`lobby-step ${joinedCount >= 1 ? 'is-done' : ''}`}>1. Room Open</span>
+          <span className={`lobby-step ${joinedCount === 2 ? 'is-done' : 'is-active'}`}>
+            2. Opponent Joined ({joinedCount}/2)
+          </span>
+          <span className={`lobby-step ${readyCount === 2 ? 'is-done' : joinedCount === 2 ? 'is-active' : ''}`}>
+            3. Ready Up ({readyCount}/2)
+          </span>
+        </div>
+
         <div className="lobby-invite-panel">
           {qrDataUrl && (
             <div className="qr-code-box">
-              <img
-                src={qrDataUrl}
-                alt={`QR code to join room ${roomState.roomCode}`}
-                className="qr-code-img"
-                data-testid="room-qr"
-              />
-              <span className="qr-caption">Scan to join instantly</span>
+              <div className="qr-img-frame">
+                <img
+                  src={qrDataUrl}
+                  alt={`QR code to join room ${roomState.roomCode}`}
+                  className="qr-code-img"
+                  data-testid="room-qr"
+                />
+              </div>
+              <span className="qr-caption">Scan with phone camera</span>
             </div>
           )}
 
           <div className="room-code-box">
-            <span className="room-code-label">ROOM CODE</span>
+            <span className="room-code-label">SHARE ROOM CODE</span>
             <span className="room-code-value" data-testid="room-code">
               {roomState.roomCode}
             </span>
@@ -164,13 +184,20 @@ export function LobbyScreen({
           {renderSlotCard(1, player1)}
         </div>
 
+        <div className="lobby-features-strip" aria-label="Available Match Features">
+          <span>🎮 Move <kbd>A</kbd>/<kbd>D</kbd> • Jump <kbd>W</kbd> • Kick <kbd>Space</kbd></span>
+          <span>📱 Touch &amp; Fullscreen in HUD</span>
+          <span>📊 <kbd>F3</kbd> Net/FPS Debug</span>
+          <span>🔄 15s Auto-Reconnect</span>
+        </div>
+
         <div className="lobby-footer">
           {roomState.players.length < 2 ? (
             <p className="muted">
               Scan the QR code or share <strong>{roomState.roomCode}</strong> so your opponent can join.
             </p>
           ) : (
-            <p className="muted">Both players joined! Press Ready to start the 3-second kickoff countdown.</p>
+            <p className="muted">Both players joined! Press Ready Up to start the 3-second kickoff countdown.</p>
           )}
 
           {localPlayer && (

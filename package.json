@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
+    "serve": "^14.2.8",
     "typescript": "^5.8.2"
   },
   "engines": {

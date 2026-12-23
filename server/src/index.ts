@@ -137,9 +137,11 @@ export async function startHeadBallServer(
   const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
 
-  logger.info('Server', 'Head Ball multiplayer server listening', {
-    host: config.host,
-    port: actualPort,
+  logger.info('Server', 'Head Ball backend server listening', {
+    backendHost: config.host,
+    backendPort: actualPort,
+    tickRateHz: config.tickRateHz,
+    snapshotRateHz: config.snapshotRateHz,
   });
 
   return {

@@ -200,4 +200,119 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
 
     engine.destroy();
   });
+
+  it('preserves sequential inputs from TCP jitter bursts without overwriting moves', () => {
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    expect(engine.phase).toBe('PLAYING');
+
+    const startX = engine.physics.getPlayerState(0).x;
+    const staleTargetTick = engine.tick - 2; // Simulates a high-ping packet arriving past its targetTick
+
+    // Burst of 3 sequential inputs arriving together: move=1, move=1, then move=0 (release)
+    engine.acceptInput(
+      0,
+      { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs, targetTick: staleTargetTick },
+      nowMs
+    );
+    engine.acceptInput(
+      0,
+      { seq: 2, move: 1, jump: false, kick: false, clientTime: nowMs + 16, targetTick: staleTargetTick + 1 },
+      nowMs
+    );
+    engine.acceptInput(
+      0,
+      { seq: 3, move: 0, jump: false, kick: false, clientTime: nowMs + 32, targetTick: staleTargetTick + 2 },
+      nowMs
+    );
+
+    // Step 3 ticks: move=1 should NOT have been erased by the trailing move=0 in the burst
+    engine.stepTick(nowMs + 16.67);
+    engine.stepTick(nowMs + 33.34);
+    engine.stepTick(nowMs + 50.0);
+
+    const afterX = engine.physics.getPlayerState(0).x;
+    expect(afterX).toBeGreaterThan(startX + 0.01);
+
+    engine.destroy();
+  });
+
+  it('compensates high-ping kicks via bounded viewTick when ball recently moved past range, but blocks stale kicks after opponent touch', () => {
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    expect(engine.phase).toBe('PLAYING');
+
+    // Step a tick where ball is right in front of P0 so stateHistory records it
+    engine.physics.setPlayerState(0, 5.0, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(5.7, PLAYER_SPAWN_Y + 0.1, 0, 0);
+    nowMs += 16.67;
+    engine.stepTick(nowMs);
+    const seenTick = engine.tick;
+
+    // Advance 4 ticks and move ball just outside direct KICK_RANGE (1.42m) due to high-ping transit
+    for (let i = 0; i < 4; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    engine.physics.setBallState(6.75, PLAYER_SPAWN_Y + 0.1, 0, 0);
+
+    engine.acceptInput(
+      0,
+      { seq: 1, move: 1, jump: false, kick: true, clientTime: nowMs, viewTick: seenTick },
+      nowMs
+    );
+    const kickRes = engine.stepTick(nowMs + 16.67);
+    expect(kickRes.events.some((e) => e.type === 'BALL_KICKED' && e.slot === 0)).toBe(true);
+
+    // Wait out cooldown, opponent kicks ball first, then P0 tries to rewind before opponent kick -> blocked
+    for (let i = 0; i < 25; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    engine.physics.setPlayerState(1, 9.0, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(8.3, PLAYER_SPAWN_Y + 0.1, 0, 0);
+    const preOpponentKickTick = engine.tick;
+    engine.acceptInput(1, { seq: 1, move: -1, jump: false, kick: true, clientTime: nowMs }, nowMs);
+    const oppKickRes = engine.stepTick(nowMs + 16.67);
+    expect(oppKickRes.events.some((e) => e.type === 'BALL_KICKED' && e.slot === 1)).toBe(true);
+
+    // P0 tries to kick using a viewTick older than opponent's kick while ball is out of range -> rejected
+    engine.physics.setPlayerState(0, 5.0, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(7.1, PLAYER_SPAWN_Y + 0.1, 0, 0);
+    engine.acceptInput(
+      0,
+      { seq: 2, move: 1, jump: false, kick: true, clientTime: nowMs + 20, viewTick: preOpponentKickTick },
+      nowMs + 20
+    );
+    const staleKickRes = engine.stepTick(nowMs + 33.34);
+    expect(staleKickRes.events.some((e) => e.type === 'BALL_KICKED' && e.slot === 0)).toBe(false);
+
+    engine.destroy();
+  });
 });

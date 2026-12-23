@@ -83,7 +83,8 @@ export class InputPredictor {
     input: KinematicsInput,
     nowMs: number,
     canControl: boolean,
-    targetTick?: number
+    targetTick?: number,
+    viewTick?: number
   ): PlayerInputMessage | null {
     const effectiveInput: KinematicsInput = canControl
       ? input
@@ -101,6 +102,7 @@ export class InputPredictor {
       kick: effectiveInput.kick,
       clientTime: Math.round(nowMs),
       ...(targetTick !== undefined ? { targetTick } : {}),
+      ...(viewTick !== undefined ? { viewTick } : {}),
     };
 
     const stepResult = stepPlayerKinematics(this.state, effectiveInput, this.fixedDtSeconds, true);
