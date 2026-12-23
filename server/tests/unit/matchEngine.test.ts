@@ -136,7 +136,7 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     engine.destroy();
   });
 
-  it('spreads tick-targeted low-FPS input batches cleanly across ticks, deduplicates seq, and resolves simultaneous kicks deterministically', () => {
+  it('schedules discrete future-tick actions, deduplicates seq & actionId, and resolves simultaneous kicks deterministically', () => {
     const engine = new MatchEngine({
       tickRateHz: 60,
       matchDurationMs: 10_000,
@@ -155,28 +155,27 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     expect(engine.phase).toBe('PLAYING');
 
     const startTick = engine.tick;
-    // Low-FPS client sends batched inputs targeting consecutive ticks
+    // Continuous move update + discrete action targeting startTick + 2
     expect(
-      engine.acceptInput(
+      engine.acceptInput(0, { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs }, nowMs)
+    ).toBe(true);
+    expect(
+      engine.acceptAction(
         0,
-        { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs, targetTick: startTick + 1 },
+        { actionId: 101, type: 'JUMP_PRESS', clientTime: nowMs, clientTick: startTick + 2 },
         nowMs
       )
     ).toBe(true);
+    // Duplicate actionId & duplicate seq must both be rejected
     expect(
-      engine.acceptInput(
+      engine.acceptAction(
         0,
-        { seq: 2, move: 1, jump: true, kick: false, clientTime: nowMs, targetTick: startTick + 2 },
+        { actionId: 101, type: 'JUMP_PRESS', clientTime: nowMs, clientTick: startTick + 2 },
         nowMs
       )
-    ).toBe(true);
-    // Duplicate seq must be rejected
+    ).toBe(false);
     expect(
-      engine.acceptInput(
-        0,
-        { seq: 2, move: 1, jump: true, kick: false, clientTime: nowMs, targetTick: startTick + 2 },
-        nowMs
-      )
+      engine.acceptInput(0, { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs }, nowMs)
     ).toBe(false);
 
     const t1 = engine.stepTick(nowMs + 16.67);
@@ -189,8 +188,8 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     engine.physics.setPlayerState(0, 7.2, PLAYER_SPAWN_Y, 0, 0);
     engine.physics.setPlayerState(1, 8.8, PLAYER_SPAWN_Y, 0, 0);
     engine.physics.setBallState(8.0, PLAYER_SPAWN_Y + 0.1, 0, 0);
-    engine.acceptInput(0, { seq: 3, move: 1, jump: false, kick: true, clientTime: nowMs + 40 }, nowMs + 40);
-    engine.acceptInput(1, { seq: 1, move: -1, jump: false, kick: true, clientTime: nowMs + 40 }, nowMs + 40);
+    engine.acceptAction(0, { actionId: 102, type: 'KICK', clientTime: nowMs + 40 }, nowMs + 40);
+    engine.acceptAction(1, { actionId: 201, type: 'KICK', clientTime: nowMs + 40 }, nowMs + 40);
 
     const simKick = engine.stepTick(nowMs + 50);
     const kickEvents = simKick.events.filter((e) => e.type === 'BALL_KICKED');
@@ -201,7 +200,7 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     engine.destroy();
   });
 
-  it('preserves sequential inputs from TCP jitter bursts without overwriting moves', () => {
+  it('coalesces stale movement bursts to newest continuous state without dropping discrete kick or jump actions', () => {
     const engine = new MatchEngine({
       tickRateHz: 60,
       matchDurationMs: 10_000,
@@ -219,33 +218,22 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     }
     expect(engine.phase).toBe('PLAYING');
 
+    engine.physics.setPlayerState(0, 5.0, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(5.7, PLAYER_SPAWN_Y + 0.1, 0, 0);
     const startX = engine.physics.getPlayerState(0).x;
-    const staleTargetTick = engine.tick - 2; // Simulates a high-ping packet arriving past its targetTick
 
-    // Burst of 3 sequential inputs arriving together: move=1, move=1, then move=0 (release)
-    engine.acceptInput(
-      0,
-      { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs, targetTick: staleTargetTick },
-      nowMs
-    );
-    engine.acceptInput(
-      0,
-      { seq: 2, move: 1, jump: false, kick: false, clientTime: nowMs + 16, targetTick: staleTargetTick + 1 },
-      nowMs
-    );
-    engine.acceptInput(
-      0,
-      { seq: 3, move: 0, jump: false, kick: false, clientTime: nowMs + 32, targetTick: staleTargetTick + 2 },
-      nowMs
-    );
+    // Burst of continuous movements ending in move=0 (release) PLUS discrete KICK & JUMP_PRESS actions
+    engine.acceptInput(0, { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs }, nowMs);
+    engine.acceptAction(0, { actionId: 501, type: 'KICK', clientTime: nowMs + 8 }, nowMs + 8);
+    engine.acceptInput(0, { seq: 2, move: 1, jump: false, kick: false, clientTime: nowMs + 16 }, nowMs + 16);
+    engine.acceptInput(0, { seq: 3, move: 0, jump: false, kick: false, clientTime: nowMs + 32 }, nowMs + 32);
 
-    // Step 3 ticks: move=1 should NOT have been erased by the trailing move=0 in the burst
-    engine.stepTick(nowMs + 16.67);
-    engine.stepTick(nowMs + 33.34);
-    engine.stepTick(nowMs + 50.0);
-
-    const afterX = engine.physics.getPlayerState(0).x;
-    expect(afterX).toBeGreaterThan(startX + 0.01);
+    const tick1 = engine.stepTick(nowMs + 16.67);
+    // Coalesced move=0 means player velocity stays neutral (no stale movement replay),
+    // while discrete KICK action was NOT erased by trailing move=0
+    expect(Math.abs(engine.physics.getPlayerState(0).x - startX)).toBeLessThan(0.01);
+    expect(tick1.events.some((e) => e.type === 'BALL_KICKED' && e.slot === 0)).toBe(true);
+    expect(engine.getKickStats().kickAccepted).toBe(1);
 
     engine.destroy();
   });

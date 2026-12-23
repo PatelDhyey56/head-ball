@@ -37,6 +37,7 @@ import {
   type EndReason,
   type KinematicsInput,
   type MatchPhase,
+  type PlayerActionMessage,
   type PlayerInputMessage,
   type PlayerKinematicsState,
   type PlayerSlot,
@@ -136,6 +137,7 @@ export class LocalPracticeTransport implements GameTransport {
 
   private localAckSeq = 0;
   private lastQueuedSeq = 0;
+  private seenActionIds = new Set<number>();
   private pendingLocalInputs: PlayerInputMessage[] = [];
   private localInput: KinematicsInput = { move: 0, jump: false, kick: false };
   private latchedLocalJump = false;
@@ -229,6 +231,23 @@ export class LocalPracticeTransport implements GameTransport {
     }
   }
 
+  sendAction(action: PlayerActionMessage): void {
+    if (this.phase !== 'PLAYING') return;
+    if (this.seenActionIds.has(action.actionId)) return;
+    this.seenActionIds.add(action.actionId);
+    if (this.seenActionIds.size > 128) {
+      const oldest = this.seenActionIds.values().next().value;
+      if (oldest !== undefined) {
+        this.seenActionIds.delete(oldest);
+      }
+    }
+    if (action.type === 'JUMP_PRESS') {
+      this.latchedLocalJump = true;
+    } else if (action.type === 'KICK') {
+      this.latchedLocalKick = true;
+    }
+  }
+
   sendReady(): void {}
 
   sendRematch(request: boolean): void {
@@ -276,6 +295,7 @@ export class LocalPracticeTransport implements GameTransport {
     this.goalAwardedThisRound = false;
     this.localAckSeq = 0;
     this.lastQueuedSeq = 0;
+    this.seenActionIds.clear();
     this.pendingLocalInputs = [];
     this.localInput = { move: 0, jump: false, kick: false };
     this.latchedLocalJump = false;

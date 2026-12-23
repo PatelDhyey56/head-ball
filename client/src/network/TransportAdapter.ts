@@ -1,4 +1,5 @@
 import type {
+  PlayerActionMessage,
   PlayerInputMessage,
   PongMessage,
   RoomCreateConfig,
@@ -34,6 +35,7 @@ export interface GameTransport {
   clearStoredSession(): void;
 
   sendInput(input: PlayerInputMessage): void;
+  sendAction(action: PlayerActionMessage): void;
   sendReady(ready: boolean): void;
   sendRematch(request: boolean): void;
   sendPing(clientTime: number): void;

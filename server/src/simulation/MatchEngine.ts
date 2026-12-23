@@ -4,19 +4,37 @@ import {
   DEFAULT_TICK_RATE_HZ,
   GOAL_PAUSE_DURATION_MS,
   INPUT_TIMEOUT_MS,
+  MAX_ACTION_AGE_MS,
   MAX_INPUT_LEAD_TICKS,
   MAX_INPUT_RATE_PER_SEC,
   MAX_KICK_REWIND_MS,
+  MAX_SEEN_ACTION_IDS,
   MAX_STATE_HISTORY,
   type EndReason,
+  type LagCompensatedBallLookup,
   type MatchPhase,
+  type PlayerActionMessage,
+  type PlayerActionType,
   type PlayerInputMessage,
   type PlayerSlot,
   type ServerEvent,
+  type ServerSimTelemetry,
   type WorldSnapshot,
+  validatePlayerAction,
   validatePlayerInput,
 } from '@headball/shared';
 import { PhysicsWorld, type PhysicsInputCommand } from './PhysicsWorld.js';
+
+interface QueuedAction {
+  type: PlayerActionType;
+  scheduledTick: number;
+  viewTick?: number;
+}
+
+interface StateHistoryEntry {
+  snapshot: WorldSnapshot;
+  resetGeneration: number;
+}
 
 export interface PlayerEngineSlot {
   slot: PlayerSlot;
@@ -24,10 +42,16 @@ export interface PlayerEngineSlot {
   connected: boolean;
   lastAckSeq: number;
   lastInputAtMs: number;
+  lastInputAgeMs: number;
   activeInput: PhysicsInputCommand;
+  lastContinuousJump: boolean;
+  lastContinuousKick: boolean;
   latchedJump: boolean;
   latchedKick: boolean;
-  tickInputs: Map<number, PhysicsInputCommand>;
+  latchedViewTick?: number;
+  pendingActions: QueuedAction[];
+  seenActionOrder: number[];
+  seenActionSet: Set<number>;
   rateWindowStartMs: number;
   rateCount: number;
 }
@@ -66,10 +90,16 @@ export class MatchEngine {
   private nextEventId = 1;
   private slots: [PlayerEngineSlot | null, PlayerEngineSlot | null] = [null, null];
   private goalAwardedThisRound = false;
-  private stateHistory: WorldSnapshot[] = [];
+  private stateHistory: StateHistoryEntry[] = [];
+  private resetGeneration = 1;
   private lastBallKickTick = 0;
+  private lastBallTouchTickBySlot: [number, number] = [0, 0];
   private lastResetTick = 0;
   private readonly maxKickRewindTicks: number;
+  private readonly maxActionAgeTicks: number;
+  private kickAcceptedCount = 0;
+  private kickRejectedCount = 0;
+  private kickPostTouchInvalidatedCount = 0;
 
   constructor(options: MatchEngineOptions = {}) {
     this.tickRateHz = options.tickRateHz ?? DEFAULT_TICK_RATE_HZ;
@@ -77,6 +107,10 @@ export class MatchEngine {
     this.maxKickRewindTicks = Math.max(
       1,
       Math.round((MAX_KICK_REWIND_MS / 1000) * this.tickRateHz)
+    );
+    this.maxActionAgeTicks = Math.max(
+      this.maxKickRewindTicks,
+      Math.round((MAX_ACTION_AGE_MS / 1000) * this.tickRateHz)
     );
     this.matchDurationMs = options.matchDurationMs ?? DEFAULT_MATCH_DURATION_MS;
     this.countdownDurationMs = options.countdownDurationMs ?? COUNTDOWN_DURATION_MS;
@@ -92,10 +126,15 @@ export class MatchEngine {
       connected: true,
       lastAckSeq: 0,
       lastInputAtMs: nowMs,
+      lastInputAgeMs: 0,
       activeInput: { move: 0, jump: false, kick: false },
+      lastContinuousJump: false,
+      lastContinuousKick: false,
       latchedJump: false,
       latchedKick: false,
-      tickInputs: new Map(),
+      pendingActions: [],
+      seenActionOrder: [],
+      seenActionSet: new Set(),
       rateWindowStartMs: nowMs,
       rateCount: 0,
     };
@@ -107,11 +146,16 @@ export class MatchEngine {
     entry.connected = connected;
     if (!connected) {
       entry.activeInput = { move: 0, jump: false, kick: false };
+      entry.lastContinuousJump = false;
+      entry.lastContinuousKick = false;
       entry.latchedJump = false;
       entry.latchedKick = false;
-      entry.tickInputs.clear();
+      entry.latchedViewTick = undefined;
+      entry.pendingActions = [];
     } else {
       entry.lastInputAtMs = nowMs;
+      this.resetGeneration += 1;
+      this.lastResetTick = this.tick;
     }
     this.pausedForDisconnect = this.isAnyActivePlayerDisconnected();
   }
@@ -139,15 +183,24 @@ export class MatchEngine {
     this.goalAwardedThisRound = false;
     this.pausedForDisconnect = false;
     this.stateHistory = [];
+    this.resetGeneration += 1;
     this.lastBallKickTick = this.tick;
+    this.lastBallTouchTickBySlot = [this.tick, this.tick];
     this.lastResetTick = this.tick;
+    this.kickAcceptedCount = 0;
+    this.kickRejectedCount = 0;
+    this.kickPostTouchInvalidatedCount = 0;
     this.physics.resetPositions();
     for (const slot of [0, 1] as const) {
       if (this.slots[slot]) {
-        this.slots[slot]!.activeInput = { move: 0, jump: false, kick: false };
-        this.slots[slot]!.latchedJump = false;
-        this.slots[slot]!.latchedKick = false;
-        this.slots[slot]!.tickInputs.clear();
+        const s = this.slots[slot]!;
+        s.activeInput = { move: 0, jump: false, kick: false };
+        s.lastContinuousJump = false;
+        s.lastContinuousKick = false;
+        s.latchedJump = false;
+        s.latchedKick = false;
+        s.latchedViewTick = undefined;
+        s.pendingActions = [];
       }
     }
   }
@@ -156,9 +209,14 @@ export class MatchEngine {
     this.startCountdown();
   }
 
+  /**
+   * Accepts continuous player state (move + jump held) and coalesces superseded
+   * movement states when multiple messages arrive in a TCP burst, while latching
+   * discrete action edges so a trailing movement packet cannot erase a jump/kick.
+   */
   acceptInput(slot: PlayerSlot, rawInput: unknown, nowMs: number): boolean {
     const entry = this.slots[slot];
-    if (!entry) return false;
+    if (!entry || !entry.connected || this.phase === 'ENDED') return false;
 
     const validated: PlayerInputMessage | null = validatePlayerInput(rawInput);
     if (!validated) return false;
@@ -180,51 +238,98 @@ export class MatchEngine {
 
     entry.lastAckSeq = validated.seq;
     entry.lastInputAtMs = nowMs;
-    const cmd: PhysicsInputCommand = {
+
+    if (validated.targetTick !== undefined) {
+      const clampedTarget = Math.min(this.tick + MAX_INPUT_LEAD_TICKS, validated.targetTick);
+      entry.lastInputAgeMs = Math.max(0, Math.round((this.tick - clampedTarget) * this.tickDtMs));
+    }
+
+    // Coalesce continuous movement/hold state to newest valid state
+    entry.activeInput = {
       move: validated.move,
       jump: validated.jump,
       kick: validated.kick,
       ...(validated.viewTick !== undefined ? { viewTick: validated.viewTick } : {}),
     };
-    entry.activeInput = cmd;
 
-    // Schedule into bounded tick window if targetTick is provided; preserve sequential bursts without
-    // overwriting earlier queued ticks, while executing immediately on nextTick when queue is empty
-    if (validated.targetTick !== undefined && this.phase === 'PLAYING') {
-      const nextTick = this.tick + 1;
-      const maxTick = this.tick + MAX_INPUT_LEAD_TICKS;
-
-      let minOrderedTick = nextTick;
-      let hasFutureQueued = false;
-      for (const tickKey of entry.tickInputs.keys()) {
-        if (tickKey <= this.tick) {
-          entry.tickInputs.delete(tickKey);
-        } else {
-          hasFutureQueued = true;
-          if (tickKey >= minOrderedTick) {
-            minOrderedTick = tickKey + 1;
-          }
+    // Preserve rising-edge discrete transitions inside bursts unless match isn't active
+    if (this.phase === 'PLAYING') {
+      if (validated.jump && !entry.lastContinuousJump) {
+        entry.latchedJump = true;
+      }
+      if (validated.kick && !entry.lastContinuousKick) {
+        entry.latchedKick = true;
+        if (validated.viewTick !== undefined) {
+          entry.latchedViewTick = validated.viewTick;
         }
       }
+    }
+    entry.lastContinuousJump = validated.jump;
+    entry.lastContinuousKick = validated.kick;
+    return true;
+  }
 
-      let scheduledTick = Math.max(nextTick, Math.min(maxTick, validated.targetTick));
-      if (!hasFutureQueued && scheduledTick > nextTick) {
-        scheduledTick = nextTick;
-      } else if (scheduledTick < minOrderedTick) {
-        scheduledTick = Math.min(maxTick, minOrderedTick);
+  /**
+   * Accepts an independently identifiable discrete player action (KICK or JUMP_PRESS),
+   * deduplicated by actionId and validated against action age and active phase bounds.
+   */
+  acceptAction(slot: PlayerSlot, rawAction: unknown, nowMs: number): boolean {
+    const entry = this.slots[slot];
+    if (!entry || !entry.connected || this.phase !== 'PLAYING' || this.pausedForDisconnect) {
+      return false;
+    }
+
+    const validated: PlayerActionMessage | null = validatePlayerAction(rawAction);
+    if (!validated) return false;
+
+    if (nowMs - entry.rateWindowStartMs >= 1000) {
+      entry.rateWindowStartMs = nowMs;
+      entry.rateCount = 0;
+    }
+    entry.rateCount += 1;
+    if (entry.rateCount > MAX_INPUT_RATE_PER_SEC) {
+      return false;
+    }
+
+    // Deduplicate action ID within bounded history
+    if (entry.seenActionSet.has(validated.actionId)) {
+      return false;
+    }
+
+    // Validate age claim against server tick window when clientTick/viewTick is provided
+    const claimedTick = validated.clientTick ?? validated.viewTick;
+    if (claimedTick !== undefined) {
+      if (
+        claimedTick < this.lastResetTick ||
+        this.tick - claimedTick > this.maxActionAgeTicks ||
+        claimedTick - this.tick > MAX_INPUT_LEAD_TICKS
+      ) {
+        return false;
       }
+    }
 
-      const existing = entry.tickInputs.get(scheduledTick);
-      entry.tickInputs.set(scheduledTick, {
-        move: cmd.move,
-        jump: (existing?.jump ?? false) || cmd.jump,
-        kick: (existing?.kick ?? false) || cmd.kick,
-        viewTick: cmd.viewTick ?? existing?.viewTick,
-      });
-    } else {
-      // Latch rising-edge taps so rapid jump/kick taps between server ticks are never lost without delaying move
-      if (validated.jump) entry.latchedJump = true;
-      if (validated.kick) entry.latchedKick = true;
+    entry.seenActionSet.add(validated.actionId);
+    entry.seenActionOrder.push(validated.actionId);
+    if (entry.seenActionOrder.length > MAX_SEEN_ACTION_IDS) {
+      const oldestId = entry.seenActionOrder.shift()!;
+      entry.seenActionSet.delete(oldestId);
+    }
+
+    entry.lastInputAtMs = nowMs;
+    const nextTick = this.tick + 1;
+    const maxLeadTick = this.tick + MAX_INPUT_LEAD_TICKS;
+    const scheduledTick =
+      validated.clientTick !== undefined
+        ? Math.max(nextTick, Math.min(maxLeadTick, validated.clientTick))
+        : nextTick;
+
+    entry.pendingActions.push({
+      type: validated.type,
+      scheduledTick,
+      ...(validated.viewTick !== undefined ? { viewTick: validated.viewTick } : {}),
+    });
+    if (entry.pendingActions.length > 16) {
+      entry.pendingActions.shift();
     }
     return true;
   }
@@ -298,8 +403,18 @@ export class MatchEngine {
           this.phase = 'PLAYING';
           this.goalAwardedThisRound = false;
           this.physics.resetPositions();
+          this.resetGeneration += 1;
           this.lastBallKickTick = this.tick;
+          this.lastBallTouchTickBySlot = [this.tick, this.tick];
           this.lastResetTick = this.tick;
+          for (const slot of [0, 1] as const) {
+            if (this.slots[slot]) {
+              this.slots[slot]!.pendingActions = [];
+              this.slots[slot]!.latchedJump = false;
+              this.slots[slot]!.latchedKick = false;
+              this.slots[slot]!.latchedViewTick = undefined;
+            }
+          }
         }
       }
 
@@ -316,9 +431,24 @@ export class MatchEngine {
       this.resolvePlayerInput(1, nowMs),
     ];
 
-    const physOut = this.physics.step(inputs, !this.goalAwardedThisRound, (viewTick) =>
-      this.resolveLagCompensatedBall(viewTick)
+    const physOut = this.physics.step(inputs, !this.goalAwardedThisRound, (viewTick, slot) =>
+      this.resolveLagCompensatedBall(viewTick, slot)
     );
+
+    for (const attempt of physOut.kickAttempts) {
+      if (attempt.accepted) {
+        this.kickAcceptedCount += 1;
+      } else {
+        this.kickRejectedCount += 1;
+        if (attempt.reason === 'POST_TOUCH_INVALIDATED') {
+          this.kickPostTouchInvalidatedCount += 1;
+        }
+      }
+    }
+
+    for (const touchedSlot of physOut.touchedSlots) {
+      this.lastBallTouchTickBySlot[touchedSlot] = this.tick;
+    }
 
     for (const jumpedSlot of physOut.jumpedSlots) {
       events.push({
@@ -333,6 +463,7 @@ export class MatchEngine {
       this.lastBallKickTick = this.tick;
     }
     for (const kicked of physOut.kickedSlots) {
+      this.lastBallTouchTickBySlot[kicked.slot] = this.tick;
       events.push({
         id: this.nextEventId++,
         type: 'BALL_KICKED',
@@ -366,8 +497,11 @@ export class MatchEngine {
       }
     }
 
-    // Record bounded authoritative state history ring
-    this.stateHistory.push(this.buildSnapshot(nowMs));
+    // Record bounded authoritative state history ring with segment generation
+    this.stateHistory.push({
+      snapshot: this.buildSnapshot(nowMs),
+      resetGeneration: this.resetGeneration,
+    });
     if (this.stateHistory.length > MAX_STATE_HISTORY) {
       this.stateHistory.shift();
     }
@@ -384,26 +518,68 @@ export class MatchEngine {
   }
 
   getSnapshotAtTick(targetTick: number): WorldSnapshot | null {
-    return this.stateHistory.find((s) => s.tick === targetTick) ?? null;
+    return this.stateHistory.find((entry) => entry.snapshot.tick === targetTick)?.snapshot ?? null;
   }
 
-  private resolveLagCompensatedBall(viewTick: number): { x: number; y: number } | null {
+  getKickStats(): {
+    kickAccepted: number;
+    kickRejected: number;
+    kickPostTouchInvalidated: number;
+  } {
+    return {
+      kickAccepted: this.kickAcceptedCount,
+      kickRejected: this.kickRejectedCount,
+      kickPostTouchInvalidated: this.kickPostTouchInvalidatedCount,
+    };
+  }
+
+  getInputMetrics(): { inputAgeMs: number; inputQueueDepth: number } {
+    let maxAge = 0;
+    let totalDepth = 0;
+    for (const entry of this.slots) {
+      if (!entry || !entry.connected) continue;
+      if (entry.lastInputAgeMs > maxAge) maxAge = entry.lastInputAgeMs;
+      totalDepth += entry.pendingActions.length;
+    }
+    return {
+      inputAgeMs: maxAge,
+      inputQueueDepth: totalDepth,
+    };
+  }
+
+  private resolveLagCompensatedBall(
+    viewTick: number,
+    kickerSlot: PlayerSlot
+  ): LagCompensatedBallLookup {
     if (this.phase !== 'PLAYING' || this.goalAwardedThisRound) {
-      return null;
+      return { ball: null, reason: 'INACTIVE_PHASE' };
     }
+    if (viewTick >= this.tick || this.tick - viewTick > this.maxKickRewindTicks) {
+      return { ball: null, reason: 'OUT_OF_REWIND_WINDOW' };
+    }
+    if (viewTick < this.lastResetTick) {
+      return { ball: null, reason: 'SEGMENT_BOUNDARY' };
+    }
+
+    const otherSlot: PlayerSlot = kickerSlot === 0 ? 1 : 0;
     if (
-      viewTick >= this.tick ||
-      this.tick - viewTick > this.maxKickRewindTicks ||
-      viewTick < this.lastResetTick ||
-      viewTick < this.lastBallKickTick
+      this.lastBallKickTick > viewTick ||
+      this.lastBallTouchTickBySlot[otherSlot] > viewTick
     ) {
-      return null;
+      return { ball: null, reason: 'POST_TOUCH_INVALIDATED' };
     }
-    const snap = this.getSnapshotAtTick(viewTick);
-    if (!snap || snap.phase !== 'PLAYING') {
-      return null;
+
+    const entry = this.stateHistory.find((item) => item.snapshot.tick === viewTick);
+    if (
+      !entry ||
+      entry.resetGeneration !== this.resetGeneration ||
+      entry.snapshot.phase !== 'PLAYING'
+    ) {
+      return { ball: null, reason: 'SEGMENT_BOUNDARY' };
     }
-    return { x: snap.ball.x, y: snap.ball.y };
+    return {
+      ball: { x: entry.snapshot.ball.x, y: entry.snapshot.ball.y },
+    };
   }
 
   private resolvePlayerInput(slot: PlayerSlot, nowMs: number): PhysicsInputCommand {
@@ -412,43 +588,50 @@ export class MatchEngine {
       return { move: 0, jump: false, kick: false };
     }
 
-    // Discard any expired tick-targeted entries from past ticks
-    for (const tickKey of entry.tickInputs.keys()) {
-      if (tickKey < this.tick) {
-        entry.tickInputs.delete(tickKey);
-      }
-    }
-
-    const scheduled = entry.tickInputs.get(this.tick);
-    if (scheduled) {
-      entry.tickInputs.delete(this.tick);
-      entry.activeInput = scheduled;
-      const jump = scheduled.jump || entry.latchedJump;
-      const kick = scheduled.kick || entry.latchedKick;
-      entry.latchedJump = false;
-      entry.latchedKick = false;
-      return {
-        move: scheduled.move,
-        jump,
-        kick,
-        ...(scheduled.viewTick !== undefined ? { viewTick: scheduled.viewTick } : {}),
-      };
-    }
-
-    // Stop movement if input expired (e.g., network hiccup / stale held state)
+    // Stop movement if continuous input expired (e.g., network hiccup / stale held state)
     if (nowMs - entry.lastInputAtMs > INPUT_TIMEOUT_MS) {
       entry.activeInput.move = 0;
       entry.activeInput.jump = false;
       entry.activeInput.kick = false;
+      entry.lastContinuousJump = false;
+      entry.lastContinuousKick = false;
       entry.latchedJump = false;
       entry.latchedKick = false;
+      entry.latchedViewTick = undefined;
     }
-    const jump = entry.activeInput.jump || entry.latchedJump;
-    const kick = entry.activeInput.kick || entry.latchedKick;
-    const viewTick = kick ? entry.activeInput.viewTick : undefined;
+
+    let actionJump = false;
+    let actionKick = false;
+    let actionViewTick: number | undefined;
+    if (entry.pendingActions.length > 0) {
+      const remaining: QueuedAction[] = [];
+      for (const action of entry.pendingActions) {
+        if (action.scheduledTick <= this.tick) {
+          if (action.type === 'JUMP_PRESS') {
+            actionJump = true;
+          } else if (action.type === 'KICK') {
+            actionKick = true;
+            if (action.viewTick !== undefined) {
+              actionViewTick = action.viewTick;
+            }
+          }
+        } else {
+          remaining.push(action);
+        }
+      }
+      entry.pendingActions = remaining;
+    }
+
+    const jump = entry.activeInput.jump || entry.latchedJump || actionJump;
+    const kick = entry.activeInput.kick || entry.latchedKick || actionKick;
+    const viewTick = kick
+      ? actionViewTick ?? entry.latchedViewTick ?? entry.activeInput.viewTick
+      : undefined;
+
     entry.activeInput.viewTick = undefined;
     entry.latchedJump = false;
     entry.latchedKick = false;
+    entry.latchedViewTick = undefined;
     return {
       move: entry.activeInput.move,
       jump,
@@ -477,7 +660,12 @@ export class MatchEngine {
     };
   }
 
-  buildSnapshot(serverTime: number, tickDurationMs?: number, droppedTicks?: number): WorldSnapshot {
+  buildSnapshot(
+    serverTime: number,
+    tickDurationMs?: number,
+    droppedTicks?: number,
+    extraTelemetry?: Partial<ServerSimTelemetry>
+  ): WorldSnapshot {
     const buildPlayerSnap = (slot: PlayerSlot) => {
       const meta = this.slots[slot];
       if (!meta) return null;
@@ -500,6 +688,24 @@ export class MatchEngine {
     };
 
     const ball = this.physics.getBallState();
+    const inputMetrics = this.getInputMetrics();
+    const simTelemetry: ServerSimTelemetry | undefined =
+      tickDurationMs !== undefined || extraTelemetry !== undefined
+        ? {
+            tickDurationMs: tickDurationMs ?? extraTelemetry?.tickDurationMs ?? 0,
+            loopLatenessMs: extraTelemetry?.loopLatenessMs ?? 0,
+            debtMs: extraTelemetry?.debtMs ?? 0,
+            stepsPerIteration: extraTelemetry?.stepsPerIteration ?? 0,
+            overloadCount: extraTelemetry?.overloadCount ?? 0,
+            droppedTicks: droppedTicks ?? extraTelemetry?.droppedTicks ?? 0,
+            inputAgeMs: inputMetrics.inputAgeMs,
+            inputQueueDepth: inputMetrics.inputQueueDepth,
+            kickAccepted: this.kickAcceptedCount,
+            kickRejected: this.kickRejectedCount,
+            kickPostTouchInvalidated: this.kickPostTouchInvalidatedCount,
+          }
+        : undefined;
+
     return {
       tick: this.tick,
       serverTime,
@@ -520,6 +726,7 @@ export class MatchEngine {
       pausedForDisconnect: this.pausedForDisconnect,
       tickDurationMs,
       droppedTicks,
+      ...(simTelemetry ? { simTelemetry } : {}),
     };
   }
 

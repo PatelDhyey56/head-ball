@@ -41,6 +41,14 @@ export interface InterpolatedWorld {
   renderTick: number;
 }
 
+export interface SnapshotBufferTelemetry {
+  underrunCount: number;
+  missingIntervals: number;
+  extrapolationMs: number;
+  maxExtrapCeilingHits: number;
+  effectiveDelayMs: number;
+}
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
@@ -135,6 +143,12 @@ export class SnapshotBuffer {
   private observedSnapshotIntervalMs = 33.33;
   private baseDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
   private effectiveDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
+  private maxExtrapCeilingMs = MAX_EXTRAPOLATION_MS;
+  private underrunCount = 0;
+  private missingIntervals = 0;
+  private lastExtrapDurationMs = 0;
+  private maxExtrapCeilingHits = 0;
+  private wasAtExtrapCeiling = false;
 
   // Smooths brief extrapolation-to-interpolation frame mismatches without affecting goal/kickoff teleports
   private lastSampledBall: { x: number; y: number } | null = null;
@@ -170,12 +184,28 @@ export class SnapshotBuffer {
     }
   }
 
+  setExtrapCeilingMs(ceilingMs: number): void {
+    if (Number.isFinite(ceilingMs)) {
+      this.maxExtrapCeilingMs = clamp(Math.round(ceilingMs), 60, MAX_EXTRAPOLATION_MS);
+    }
+  }
+
   getBaseDelayMs(): number {
     return this.baseDelayMs;
   }
 
   getEffectiveDelayMs(): number {
     return Math.round(this.effectiveDelayMs);
+  }
+
+  getTelemetry(): SnapshotBufferTelemetry {
+    return {
+      underrunCount: this.underrunCount,
+      missingIntervals: this.missingIntervals,
+      extrapolationMs: Math.round(this.lastExtrapDurationMs),
+      maxExtrapCeilingHits: this.maxExtrapCeilingHits,
+      effectiveDelayMs: Math.round(this.effectiveDelayMs),
+    };
   }
 
   push(snapshot: WorldSnapshot, nowPerfMs: number): boolean {
@@ -202,6 +232,11 @@ export class SnapshotBuffer {
           ? tickDelta * this.tickDtMs
           : Math.max(0, snapshot.serverTime - prev.snapshot.serverTime);
       const serverDelta = Math.max(0, rawServerDelta);
+
+      const expectedTicks = Math.max(1, Math.round(this.observedSnapshotIntervalMs / this.tickDtMs));
+      if (tickDelta > expectedTicks * 1.75 && tickDelta < 60) {
+        this.missingIntervals += Math.max(1, Math.floor(tickDelta / expectedTicks) - 1);
+      }
 
       if (serverDelta > 0 && serverDelta < 350 && arrivalDelta < 450) {
         const instantJitter = Math.abs(arrivalDelta - serverDelta);
@@ -252,6 +287,11 @@ export class SnapshotBuffer {
     this.lastAcceptedTick = seedSnapshot ? seedSnapshot.tick : -1;
     this.lastReceivedPerfMs = seedSnapshot ? nowPerfMs : 0;
     this.arrivalJitterMs = 0;
+    this.underrunCount = 0;
+    this.missingIntervals = 0;
+    this.lastExtrapDurationMs = 0;
+    this.maxExtrapCeilingHits = 0;
+    this.wasAtExtrapCeiling = false;
     this.lastSampledBall = null;
     this.ballVisualOffset = { x: 0, y: 0 };
     this.lastSampledPlayers = [null, null];
@@ -324,7 +364,14 @@ export class SnapshotBuffer {
 
     // Detect transitions out of extrapolation or sudden post-drop frame jumps and smooth them cleanly
     const transitionFromExtrap = this.lastModeWasExtrap && !isExtrapolated;
+    if (isExtrapolated && !this.lastModeWasExtrap) {
+      this.underrunCount += 1;
+    }
     this.lastModeWasExtrap = isExtrapolated;
+    if (!isExtrapolated) {
+      this.lastExtrapDurationMs = 0;
+      this.wasAtExtrapCeiling = false;
+    }
 
     const decay = Math.exp(-14 * Math.max(0.001, Math.min(0.1, dtSeconds)));
 
@@ -467,19 +514,32 @@ export class SnapshotBuffer {
 
     // If targetRenderTime is ahead of the newest snapshot, apply physics-aware bounded extrapolation
     if (targetRenderTime > latestEntry.playoutPerfMs) {
-      const extrapMs = Math.min(MAX_EXTRAPOLATION_MS, targetRenderTime - latestEntry.playoutPerfMs);
+      const rawAheadMs = targetRenderTime - latestEntry.playoutPerfMs;
+      const extrapMs = Math.min(this.maxExtrapCeilingMs, rawAheadMs);
+      this.lastExtrapDurationMs = extrapMs;
+      if (rawAheadMs >= this.maxExtrapCeilingMs) {
+        if (!this.wasAtExtrapCeiling) {
+          this.maxExtrapCeilingHits += 1;
+          this.wasAtExtrapCeiling = true;
+        }
+      } else {
+        this.wasAtExtrapCeiling = false;
+      }
+
+      // Use conservative player extrapolation cap so remote opponents don't overshoot during stalls
+      const playerExtrapDt = Math.min(extrapMs, Math.min(this.maxExtrapCeilingMs, 95)) / 1000;
       const totalDt = extrapMs / 1000;
       const latest = latestEntry.snapshot;
 
       const extrapolatePlayer = (p: PlayerSnapshot | null): PlayerSnapshot | null => {
         if (!p) return null;
-        let x = p.x + p.vx * totalDt;
+        let x = p.x + p.vx * playerExtrapDt;
         let y = p.y;
         let vy = p.vy;
         let grounded = p.grounded;
         if (!grounded) {
-          y = p.y + p.vy * totalDt + 0.5 * GRAVITY * totalDt * totalDt;
-          vy = p.vy + GRAVITY * totalDt;
+          y = p.y + p.vy * playerExtrapDt + 0.5 * GRAVITY * playerExtrapDt * playerExtrapDt;
+          vy = p.vy + GRAVITY * playerExtrapDt;
         }
         x = clamp(x, PLAYER_MIN_X, PLAYER_MAX_X);
         const floorY = GROUND_Y - PLAYER_HALF_HEIGHT;

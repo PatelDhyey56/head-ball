@@ -95,6 +95,10 @@ export const SNAPSHOT_INTERPOLATION_DELAY_MS = 45;
 export const MAX_EXTRAPOLATION_MS = 150;
 export const MAX_INPUT_RATE_PER_SEC = 240;
 export const MAX_KICK_REWIND_MS = 180;
+export const MAX_ACTION_AGE_MS = 260;
+export const MAX_SEEN_ACTION_IDS = 128;
+export const SIMULATION_DEBT_WARN_MS = 85;
+export const MAX_SIMULATION_DEBT_MS = 500;
 export const RECONCILIATION_DEADZONE = 0.015;
 export const RECONCILIATION_SNAP_THRESHOLD = 1.6;
 

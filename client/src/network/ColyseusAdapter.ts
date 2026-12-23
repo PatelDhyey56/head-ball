@@ -10,6 +10,7 @@ import {
   normalizeRoomCode,
   sanitizeNickname,
   type ApiErrorResponse,
+  type PlayerActionMessage,
   type PlayerInputMessage,
   type PlayerMeta,
   type PongMessage,
@@ -348,6 +349,16 @@ export class ColyseusTransportAdapter implements GameTransport {
     this.impairment.scheduleOutbound(() => {
       if (this.room === room) {
         room.send(CLIENT_MESSAGES.INPUT, input);
+      }
+    });
+  }
+
+  sendAction(action: PlayerActionMessage): void {
+    const room = this.room;
+    if (!room) return;
+    this.impairment.scheduleOutbound(() => {
+      if (this.room === room) {
+        room.send(CLIENT_MESSAGES.ACTION, action);
       }
     });
   }

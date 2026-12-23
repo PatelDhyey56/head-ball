@@ -2,8 +2,10 @@ import { Room, type Client } from '@colyseus/core';
 import {
   CLIENT_MESSAGES,
   ERROR_CODES,
+  MAX_SIMULATION_DEBT_MS,
   MAX_SIMULATION_STEPS_PER_FRAME,
   SERVER_MESSAGES,
+  SIMULATION_DEBT_WARN_MS,
   normalizeRoomCode,
   sanitizeNickname,
   type PingMessage,
@@ -35,6 +37,10 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
   private ticksSinceSnapshot = 0;
   private ticksPerSnapshot = 1;
   private lastTickDurationMs = 0;
+  private lastLoopLatenessMs = 0;
+  private lastStepsPerIteration = 0;
+  private overloadCount = 0;
+  private lastOverloadWarnMs = 0;
   private droppedTicks = 0;
   private waitingExpiresAtMs = 0;
   private disposed = false;
@@ -103,6 +109,12 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
       this.engine.acceptInput(player.slot, payload, performance.now());
     });
 
+    this.onMessage(CLIENT_MESSAGES.ACTION, (client, payload) => {
+      const player = this.state.players.get(client.sessionId);
+      if (!player) return;
+      this.engine.acceptAction(player.slot, payload, performance.now());
+    });
+
     this.onMessage(CLIENT_MESSAGES.READY, (client, payload: { ready?: boolean }) => {
       if (this.state.phase !== 'WAITING') return;
       const player = this.state.players.get(client.sessionId);
@@ -148,9 +160,11 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
     });
 
     this.onMessage(CLIENT_MESSAGES.PING, (client, payload: PingMessage) => {
+      const serverReceiveTime = performance.now();
       const clientTime = typeof payload?.clientTime === 'number' ? payload.clientTime : 0;
       client.send(SERVER_MESSAGES.PONG, {
         clientTime,
+        serverReceiveTime,
         serverTime: performance.now(),
         serverTick: this.engine.tick,
       });
@@ -159,7 +173,7 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
     this.onMessage(CLIENT_MESSAGES.RESYNC, (client) => {
       client.send(
         SERVER_MESSAGES.SNAPSHOT,
-        this.engine.buildSnapshot(performance.now(), this.lastTickDurationMs, this.droppedTicks)
+        this.buildTelemetrySnapshot(performance.now())
       );
     });
 
@@ -380,15 +394,16 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
       const nowMs = performance.now();
       const elapsedMs = Math.max(0, nowMs - this.lastLoopPerfMs);
       this.lastLoopPerfMs = nowMs;
+      this.lastLoopLatenessMs = Number(Math.max(0, elapsedMs - pollIntervalMs).toFixed(3));
 
-      // Bound catch-up to prevent spiral of death under heavy load
-      const maxAccumMs = this.engine.tickDtMs * MAX_SIMULATION_STEPS_PER_FRAME;
-      if (this.accumulatorMs + elapsedMs > maxAccumMs) {
-        const overflowMs = this.accumulatorMs + elapsedMs - maxAccumMs;
+      // Keep accumulator debt bounded up to MAX_SIMULATION_DEBT_MS so transient stalls recover cleanly
+      // across bounded batches instead of silently discarding elapsed time at the 5-step cap
+      this.accumulatorMs += elapsedMs;
+      if (this.accumulatorMs > MAX_SIMULATION_DEBT_MS) {
+        const overflowMs = this.accumulatorMs - MAX_SIMULATION_DEBT_MS;
         this.droppedTicks += Math.floor(overflowMs / this.engine.tickDtMs);
-        this.accumulatorMs = maxAccumMs;
-      } else {
-        this.accumulatorMs += elapsedMs;
+        this.accumulatorMs = MAX_SIMULATION_DEBT_MS;
+        this.overloadCount += 1;
       }
 
       let stepsThisCycle = 0;
@@ -417,6 +432,21 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
           this.broadcastSnapshot();
           this.ticksSinceSnapshot = 0;
           sentCriticalSnapshot = true;
+        }
+      }
+
+      this.lastStepsPerIteration = stepsThisCycle;
+      if (this.accumulatorMs >= SIMULATION_DEBT_WARN_MS) {
+        this.overloadCount += 1;
+        if (nowMs - this.lastOverloadWarnMs >= 5_000) {
+          this.lastOverloadWarnMs = nowMs;
+          logger.warn('HeadBallRoom', 'Simulation debt sustained', {
+            roomId: this.roomId,
+            debtMs: Number(this.accumulatorMs.toFixed(2)),
+            loopLatenessMs: this.lastLoopLatenessMs,
+            overloadCount: this.overloadCount,
+            droppedTicks: this.droppedTicks,
+          });
         }
       }
 
@@ -460,12 +490,17 @@ export class HeadBallRoom extends Room<HeadBallSchema> {
     });
   }
 
+  private buildTelemetrySnapshot(nowMs: number) {
+    return this.engine.buildSnapshot(nowMs, this.lastTickDurationMs, this.droppedTicks, {
+      loopLatenessMs: this.lastLoopLatenessMs,
+      debtMs: Number(this.accumulatorMs.toFixed(2)),
+      stepsPerIteration: this.lastStepsPerIteration,
+      overloadCount: this.overloadCount,
+    });
+  }
+
   private broadcastSnapshot(): void {
-    const snap = this.engine.buildSnapshot(
-      performance.now(),
-      this.lastTickDurationMs,
-      this.droppedTicks
-    );
+    const snap = this.buildTelemetrySnapshot(performance.now());
     this.broadcast(SERVER_MESSAGES.SNAPSHOT, snap);
   }
 }

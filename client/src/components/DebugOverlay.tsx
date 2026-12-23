@@ -30,28 +30,48 @@ export function DebugOverlay({
         <strong>
           {metrics.fps} {clientConfig.targetFps ? `(cap ${clientConfig.targetFps})` : '(Auto)'}
         </strong>
-        <span>Server Tick Rate</span>
-        <strong>{metrics.tickRateHz} Hz</strong>
-        <span>Snapshot Rate</span>
-        <strong>{metrics.snapshotRateHz} Hz</strong>
-        <span>RTT / Jitter</span>
+        <span>Net Profile</span>
+        <strong>{metrics.networkProfileLabel}</strong>
+        <span>Server Tick / Snap</span>
         <strong>
-          {metrics.rttMs} / {metrics.jitterMs} ms
+          {metrics.tickRateHz} / {metrics.snapshotRateHz} Hz
         </strong>
-        <span>Interp Buffer</span>
-        <strong>{metrics.interpDelayMs} ms</strong>
-        <span>Server Tick</span>
-        <strong>{metrics.serverTick}</strong>
-        <span>Snapshot Age</span>
-        <strong>{metrics.snapshotAgeMs} ms</strong>
-        <span>Reconcile Err</span>
-        <strong>{metrics.reconciliationError.toFixed(3)} m</strong>
-        <span>Tick Duration</span>
-        <strong>{metrics.tickDurationMs.toFixed(2)} ms</strong>
-        <span>Dropped Ticks</span>
-        <strong>{metrics.droppedTicks}</strong>
-        <span>Pending Inputs</span>
-        <strong>{metrics.pendingInputs}</strong>
+        <span>RTT / Min / Jitter</span>
+        <strong>
+          {metrics.rttMs} / {metrics.minRttMs} / {metrics.jitterMs} ms
+        </strong>
+        <span>Clock Offset</span>
+        <strong>
+          {metrics.clockOffsetMs} ms ({Math.round(metrics.offsetConfidence * 100)}%)
+        </strong>
+        <span>Interp / Age</span>
+        <strong>
+          {metrics.interpDelayMs} / {metrics.snapshotAgeMs} ms
+        </strong>
+        <span>Underruns / Gaps</span>
+        <strong>
+          {metrics.underrunCount} / {metrics.missingIntervals}
+        </strong>
+        <span>Reconcile / Ball Err</span>
+        <strong>
+          {metrics.reconciliationError.toFixed(2)} / {metrics.ballCorrectionDistance.toFixed(2)} m
+        </strong>
+        <span>Replay / Pending</span>
+        <strong>
+          {metrics.replayDepth} / {metrics.pendingInputs}
+        </strong>
+        <span>Srv Tick / Lat / Debt</span>
+        <strong>
+          {metrics.tickDurationMs.toFixed(1)} / {metrics.loopLatenessMs.toFixed(1)} / {metrics.simDebtMs.toFixed(0)} ms
+        </strong>
+        <span>Overload / Dropped</span>
+        <strong>
+          {metrics.overloadCount} / {metrics.droppedTicks}
+        </strong>
+        <span>Kicks Ok / Rej / Touch</span>
+        <strong>
+          {metrics.kickAccepted} / {metrics.kickRejected} / {metrics.kickPostTouchInvalidated}
+        </strong>
       </div>
 
       <div className="impairment-panel">

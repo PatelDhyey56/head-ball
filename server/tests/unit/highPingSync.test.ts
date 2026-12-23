@@ -5,6 +5,7 @@ import {
   PLAYER_HALF_HEIGHT,
   PLAYER_SPAWN_Y,
   SNAPSHOT_INTERPOLATION_DELAY_MS,
+  classifyNetworkProfile,
   ensureRapierInitialized,
   type WorldSnapshot,
 } from '@headball/shared';
@@ -241,6 +242,7 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
     const serverSnap = engine.buildSnapshot(nowMs);
 
     rollback.reconcile(serverSnap, false);
+    expect(rollback.getReplayDepth()).toBe(0);
     const afterReconcile = rollback.getRenderState();
     expect(rollback.getReconciliationError()).toBeLessThan(0.05);
     expect(Math.abs(afterReconcile.ball.x - predictedBeforeAck.ball.x)).toBeLessThan(0.15);
@@ -272,8 +274,52 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
     }
     const decayed = rollback.getRenderState().ball.x;
     expect(decayed).toBeLessThan(prevBallX);
+    expect(rollback.getReplayDepth()).toBe(5);
+    expect(rollback.getBallCorrectionDistance()).toBeGreaterThan(0.5);
 
     rollback.destroy();
     engine.destroy();
+  });
+
+  it('computes NTP 4-timestamp clock offset, filters RTT outliers, and classifies network profiles', () => {
+    const clock = new ClockSync();
+    clock.setTickRateHz(60);
+
+    // T1=1000, T2=1060, T3=1062, T4=1142 -> serverProc=2ms, RTT=(142-2)=140ms, offset=((60)+(-80))/2=-10ms
+    const rtt1 = clock.onPong(
+      { clientTime: 1000, serverReceiveTime: 1060, serverTime: 1062, serverTick: 300 },
+      1142
+    );
+    expect(rtt1).toBe(140);
+    expect(clock.getClockOffsetMs()).toBe(-10);
+
+    for (let i = 1; i <= 5; i++) {
+      const t1 = 1000 + i * 500;
+      clock.onPong(
+        { clientTime: t1, serverReceiveTime: t1 + 60, serverTime: t1 + 62, serverTick: 300 + i * 30 },
+        t1 + 142
+      );
+    }
+    expect(clock.getMinRttMs()).toBe(140);
+    expect(clock.getOffsetConfidence()).toBeGreaterThan(0.75);
+
+    // Single sudden 450ms outlier spike must NOT overwrite minRtt or destroy offset
+    clock.onPong(
+      { clientTime: 4000, serverReceiveTime: 4300, serverTime: 4302, serverTick: 480 },
+      4452
+    );
+    expect(clock.getMinRttMs()).toBe(140);
+    expect(clock.getRttMs()).toBeLessThan(200);
+
+    expect(classifyNetworkProfile({ rttMs: 28, jitterMs: 3, packetLossPct: 0 }).profile).toBe('STABLE');
+    expect(classifyNetworkProfile({ rttMs: 165, jitterMs: 12, packetLossPct: 0 }).profile).toBe(
+      'HIGH_LATENCY'
+    );
+    expect(classifyNetworkProfile({ rttMs: 110, jitterMs: 28, packetLossPct: 2 }).profile).toBe(
+      'UNSTABLE'
+    );
+    expect(classifyNetworkProfile({ rttMs: 260, jitterMs: 50, packetLossPct: 5 }).profile).toBe(
+      'SEVERE'
+    );
   });
 });

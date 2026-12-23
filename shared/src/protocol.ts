@@ -1,3 +1,5 @@
+import type { ServerSimTelemetry } from './telemetry.js';
+
 export type MatchPhase = 'WAITING' | 'COUNTDOWN' | 'PLAYING' | 'GOAL_PAUSE' | 'ENDED';
 
 export type EndReason = 'NONE' | 'TIME_UP' | 'FORFEIT';
@@ -6,6 +8,8 @@ export type PlayerSlot = 0 | 1;
 
 export type MoveDirection = -1 | 0 | 1;
 
+export type PlayerActionType = 'KICK' | 'JUMP_PRESS';
+
 export interface PlayerInputMessage {
   seq: number;
   move: MoveDirection;
@@ -13,6 +17,14 @@ export interface PlayerInputMessage {
   kick: boolean;
   clientTime: number;
   targetTick?: number;
+  viewTick?: number;
+}
+
+export interface PlayerActionMessage {
+  actionId: number;
+  type: PlayerActionType;
+  clientTime: number;
+  clientTick?: number;
   viewTick?: number;
 }
 
@@ -54,6 +66,7 @@ export interface WorldSnapshot {
   pausedForDisconnect: boolean;
   tickDurationMs?: number;
   droppedTicks?: number;
+  simTelemetry?: ServerSimTelemetry;
 }
 
 export type ServerEvent =
@@ -143,11 +156,13 @@ export interface PingMessage {
 export interface PongMessage {
   clientTime: number;
   serverTime: number;
+  serverReceiveTime?: number;
   serverTick: number;
 }
 
 export const CLIENT_MESSAGES = {
   INPUT: 'input',
+  ACTION: 'action',
   READY: 'ready',
   REMATCH: 'rematch',
   PING: 'ping',

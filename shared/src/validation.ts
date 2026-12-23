@@ -1,4 +1,9 @@
-import type { MoveDirection, PlayerInputMessage } from './protocol.js';
+import type {
+  MoveDirection,
+  PlayerActionMessage,
+  PlayerActionType,
+  PlayerInputMessage,
+} from './protocol.js';
 
 export function sanitizeNickname(raw: unknown): string {
   if (typeof raw !== 'string') {
@@ -74,6 +79,68 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     kick,
     clientTime,
     ...(targetTick !== undefined ? { targetTick } : {}),
+    ...(viewTick !== undefined ? { viewTick } : {}),
+  };
+}
+
+export function validatePlayerAction(raw: unknown): PlayerActionMessage | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  const actionId = candidate.actionId;
+  const type = candidate.type;
+  const clientTime = candidate.clientTime;
+
+  if (
+    typeof actionId !== 'number' ||
+    !Number.isInteger(actionId) ||
+    actionId < 1 ||
+    actionId > 100_000_000
+  ) {
+    return null;
+  }
+
+  if (type !== 'KICK' && type !== 'JUMP_PRESS') {
+    return null;
+  }
+
+  if (typeof clientTime !== 'number' || !Number.isFinite(clientTime) || clientTime < 0) {
+    return null;
+  }
+
+  let clientTick: number | undefined;
+  if (candidate.clientTick !== undefined) {
+    if (
+      typeof candidate.clientTick !== 'number' ||
+      !Number.isInteger(candidate.clientTick) ||
+      candidate.clientTick < 0 ||
+      candidate.clientTick > 10_000_000
+    ) {
+      return null;
+    }
+    clientTick = candidate.clientTick;
+  }
+
+  let viewTick: number | undefined;
+  if (candidate.viewTick !== undefined) {
+    if (
+      typeof candidate.viewTick !== 'number' ||
+      !Number.isInteger(candidate.viewTick) ||
+      candidate.viewTick < 0 ||
+      candidate.viewTick > 10_000_000
+    ) {
+      return null;
+    }
+    viewTick = candidate.viewTick;
+  }
+
+  return {
+    actionId,
+    type: type as PlayerActionType,
+    clientTime,
+    ...(clientTick !== undefined ? { clientTick } : {}),
     ...(viewTick !== undefined ? { viewTick } : {}),
   };
 }

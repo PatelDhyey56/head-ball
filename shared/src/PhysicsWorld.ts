@@ -35,6 +35,7 @@ import {
   makeCollisionGroups,
 } from './constants.js';
 import type { MoveDirection, PlayerSlot, PlayerSnapshot } from './protocol.js';
+import type { KickOutcomeReason } from './telemetry.js';
 import {
   computeKickImpulse,
   stepPlayerKinematics,
@@ -64,9 +65,23 @@ export interface PhysicsPlayerRuntime {
   kinematics: PlayerKinematicsState;
 }
 
+export interface KickAttemptResult {
+  slot: PlayerSlot;
+  accepted: boolean;
+  usedLagCompensation: boolean;
+  reason: KickOutcomeReason;
+}
+
+export interface LagCompensatedBallLookup {
+  ball: { x: number; y: number } | null;
+  reason?: KickOutcomeReason;
+}
+
 export interface PhysicsStepOutput {
   jumpedSlots: PlayerSlot[];
   kickedSlots: Array<{ slot: PlayerSlot; power: number }>;
+  touchedSlots: PlayerSlot[];
+  kickAttempts: KickAttemptResult[];
   scoringSlot: PlayerSlot | null;
 }
 
@@ -434,10 +449,15 @@ export class PhysicsWorld {
   step(
     inputs: [PhysicsInputCommand, PhysicsInputCommand],
     checkGoals: boolean,
-    resolveLagCompensatedBall?: (viewTick: number) => { x: number; y: number } | null
+    resolveLagCompensatedBall?: (
+      viewTick: number,
+      slot: PlayerSlot
+    ) => LagCompensatedBallLookup | { x: number; y: number } | null
   ): PhysicsStepOutput {
     const jumpedSlots: PlayerSlot[] = [];
     const kickedSlots: Array<{ slot: PlayerSlot; power: number }> = [];
+    const kickAttempts: KickAttemptResult[] = [];
+    const touchedSlots: PlayerSlot[] = [];
     const ballPosSnapshot = this.ballBody.translation();
     const pendingKicks: Array<{
       slot: PlayerSlot;
@@ -463,12 +483,23 @@ export class PhysicsWorld {
         grounded: isGrounded,
       };
 
+      const prevCooldown = syncedState.kickCooldownMs;
+      const kickPressed = !syncedState.prevKickInput && inputs[slot].kick;
       const stepRes = stepPlayerKinematics(syncedState, inputs[slot], this.stepDtSeconds, false);
       player.kinematics = stepRes.state;
       player.body.setLinvel({ x: stepRes.state.vx, y: stepRes.state.vy }, true);
 
       if (stepRes.jumped) {
         jumpedSlots.push(slot);
+      }
+
+      if (kickPressed && !stepRes.kicked && prevCooldown > 0) {
+        kickAttempts.push({
+          slot,
+          accepted: false,
+          usedLagCompensation: false,
+          reason: 'COOLDOWN',
+        });
       }
 
       if (stepRes.kicked) {
@@ -479,28 +510,57 @@ export class PhysicsWorld {
           ballPosSnapshot.x,
           ballPosSnapshot.y
         );
+        let usedLagCompensation = false;
+        let rejectReason: KickOutcomeReason = 'OUT_OF_RANGE';
+
         if (!kick.inRange && inputs[slot].viewTick !== undefined && resolveLagCompensatedBall) {
-          const histBall = resolveLagCompensatedBall(inputs[slot].viewTick!);
-          if (histBall) {
+          const lookupRaw = resolveLagCompensatedBall(inputs[slot].viewTick!, slot);
+          const lookup: LagCompensatedBallLookup =
+            lookupRaw && 'ball' in lookupRaw
+              ? lookupRaw
+              : { ball: lookupRaw as { x: number; y: number } | null };
+
+          if (lookup.ball) {
             const currentDist = Math.hypot(ballPosSnapshot.x - pos.x, ballPosSnapshot.y - pos.y);
             if (currentDist <= KICK_RANGE * 2.2) {
               kick = computeKickImpulse(
                 pos.x,
                 pos.y,
                 stepRes.state.facing,
-                histBall.x,
-                histBall.y
+                lookup.ball.x,
+                lookup.ball.y
               );
+              if (kick.inRange) {
+                usedLagCompensation = true;
+              }
+            } else {
+              rejectReason = 'OUT_OF_RANGE';
             }
+          } else if (lookup.reason) {
+            rejectReason = lookup.reason;
           }
         }
+
         if (kick.inRange) {
+          kickAttempts.push({
+            slot,
+            accepted: true,
+            usedLagCompensation,
+            reason: usedLagCompensation ? 'REWIND_ACCEPTED' : 'DIRECT_ACCEPTED',
+          });
           pendingKicks.push({
             slot,
             facing: stepRes.state.facing,
             impulseX: kick.impulseX,
             impulseY: kick.impulseY,
             power: kick.power,
+          });
+        } else {
+          kickAttempts.push({
+            slot,
+            accepted: false,
+            usedLagCompensation: false,
+            reason: rejectReason,
           });
         }
       }
@@ -625,10 +685,24 @@ export class PhysicsWorld {
       this.ballBody.setLinvel({ x: ballVel.x * scale, y: ballVel.y * scale }, true);
     }
 
-    // 4. Check Rapier goal sensors + full goal-line crossing within goal opening
+    // 4. Detect physical ball-player contact & Rapier goal sensors
+    const postStepBallPos = this.ballBody.translation();
+    for (const slot of [0, 1] as const) {
+      if (this.passThroughSlot === slot) continue;
+      const pPos = this.players[slot].body.translation();
+      const contactDx = Math.abs(postStepBallPos.x - pPos.x);
+      const contactDy = Math.abs(postStepBallPos.y - pPos.y);
+      if (
+        contactDx <= PLAYER_RADIUS + BALL_RADIUS + 0.08 &&
+        contactDy <= PLAYER_HALF_HEIGHT + BALL_RADIUS + 0.08
+      ) {
+        touchedSlots.push(slot);
+      }
+    }
+
     let scoringSlot: PlayerSlot | null = null;
     if (checkGoals) {
-      const ballPos = this.ballBody.translation();
+      const ballPos = postStepBallPos;
       const inLeftGoalSensor = this.world.intersectionPair(this.ballCollider, this.leftGoalSensor);
       const inRightGoalSensor = this.world.intersectionPair(this.ballCollider, this.rightGoalSensor);
 
@@ -652,6 +726,8 @@ export class PhysicsWorld {
     return {
       jumpedSlots,
       kickedSlots,
+      touchedSlots,
+      kickAttempts,
       scoringSlot,
     };
   }

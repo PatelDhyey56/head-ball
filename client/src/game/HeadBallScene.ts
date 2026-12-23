@@ -16,9 +16,11 @@ import {
   RIGHT_ARENA_WALL_X,
   WORLD_HEIGHT,
   WORLD_WIDTH,
+  classifyNetworkProfile,
   ensureRapierInitialized,
   type MatchPhase,
   type MoveDirection,
+  type NetworkQualityProfile,
   type PlayerMeta,
   type PlayerSlot,
   type PongMessage,
@@ -34,16 +36,35 @@ import type { SoundSynthesizer } from './SoundSynthesizer.js';
 export interface DebugMetrics {
   fps: number;
   targetFps: number | null;
+  networkProfile: NetworkQualityProfile;
+  networkProfileLabel: string;
   tickRateHz: number;
   snapshotRateHz: number;
   rttMs: number;
+  minRttMs: number;
   jitterMs: number;
+  clockOffsetMs: number;
+  offsetConfidence: number;
   interpDelayMs: number;
   serverTick: number;
   snapshotAgeMs: number;
+  underrunCount: number;
+  missingIntervals: number;
+  extrapolationMs: number;
   reconciliationError: number;
+  ballCorrectionDistance: number;
+  replayDepth: number;
   tickDurationMs: number;
+  loopLatenessMs: number;
+  simDebtMs: number;
+  stepsPerIteration: number;
+  overloadCount: number;
   droppedTicks: number;
+  inputAgeMs: number;
+  inputQueueDepth: number;
+  kickAccepted: number;
+  kickRejected: number;
+  kickPostTouchInvalidated: number;
   pendingInputs: number;
 }
 
@@ -132,6 +153,10 @@ export class HeadBallScene extends Phaser.Scene {
   private lastLocalKickPerfMs = -1000;
   private lastLocalJumpPerfMs = -1000;
   private lastRenderAlpha = 1;
+  private nextActionId = 0;
+  private prevStepJump = false;
+  private prevStepKick = false;
+  private snapshotReceivedCount = 0;
 
   private localSlot: PlayerSlot = 0;
   private tickRateHz = DEFAULT_TICK_RATE_HZ;
@@ -217,6 +242,9 @@ export class HeadBallScene extends Phaser.Scene {
     this.pendingEvents = [];
     this.lastLocalKickPerfMs = -1000;
     this.lastLocalJumpPerfMs = -1000;
+    this.prevStepJump = false;
+    this.prevStepKick = false;
+    this.snapshotReceivedCount = 0;
     void ensureRapierInitialized().then(() => {
       if (this.scene && this.scene.key) {
         this.predictor.initPhysics();
@@ -333,6 +361,11 @@ export class HeadBallScene extends Phaser.Scene {
       this.latchedKickTap = false;
 
       if (canControl && this.bridge) {
+        const kickEdge = kick && !this.prevStepKick;
+        const jumpEdge = jump && !this.prevStepJump;
+        this.prevStepJump = jump;
+        this.prevStepKick = kick;
+
         const stepOut = this.predictor.stepLocalInput(
           { move, jump, kick },
           nowPerf,
@@ -340,10 +373,35 @@ export class HeadBallScene extends Phaser.Scene {
           targetTick
         );
         if (stepOut.message) {
-          this.bridge.transport.sendInput(stepOut.message);
+          if (kickEdge) {
+            this.nextActionId += 1;
+            this.bridge.transport.sendAction({
+              actionId: this.nextActionId,
+              type: 'KICK',
+              clientTime: Math.round(nowPerf),
+              ...(targetTick !== undefined ? { clientTick: targetTick } : {}),
+              ...(stepOut.message.viewTick !== undefined
+                ? { viewTick: stepOut.message.viewTick }
+                : {}),
+            });
+          }
+          if (jumpEdge) {
+            this.nextActionId += 1;
+            this.bridge.transport.sendAction({
+              actionId: this.nextActionId,
+              type: 'JUMP_PRESS',
+              clientTime: Math.round(nowPerf),
+              ...(targetTick !== undefined ? { clientTick: targetTick } : {}),
+            });
+          }
+          // Send coalesced continuous state (move + held jump); discrete kicks travel via sendAction
+          this.bridge.transport.sendInput({ ...stepOut.message, kick: false });
         }
         if (stepOut.localKicked) triggeredLocalKick = true;
         if (stepOut.localJumped) triggeredLocalJump = true;
+      } else {
+        this.prevStepJump = false;
+        this.prevStepKick = false;
       }
     }
 
@@ -353,10 +411,10 @@ export class HeadBallScene extends Phaser.Scene {
     this.lastRenderAlpha = renderAlpha;
     const useRollbackWorld = canControl && this.lastSnapshot !== null;
     const rollbackState = useRollbackWorld ? this.predictor.getRenderState(renderAlpha) : null;
-    const sampled = useRollbackWorld ? null : this.snapshotBuffer.sample(nowPerf, dtSeconds);
+    const sampled = this.snapshotBuffer.sample(nowPerf, dtSeconds);
 
-    // Update ball first so player eye tracking points directly at the rendered ball
-    const ball = rollbackState ? rollbackState.ball : sampled!.ball;
+    // Hybrid ball prediction: immediate client response + authoritative server reconciliation
+    const ball = rollbackState ? rollbackState.ball : sampled.ball;
     const bx = ball.x * PIXELS_PER_METER;
     const by = ball.y * PIXELS_PER_METER;
     this.ballContainer.setPosition(bx, by);
@@ -373,11 +431,11 @@ export class HeadBallScene extends Phaser.Scene {
     }
 
     // Dispatch buffered gameplay events once interpolated visuals reach their tick
-    if (sampled) {
+    if (!useRollbackWorld) {
       this.flushPendingEvents(sampled.renderTick, nowPerf);
     }
 
-    // Update local & remote player visuals
+    // Local player uses immediate prediction; remote player uses buffered snapshot interpolation (Section 4.2)
     if (rollbackState) {
       const localState = rollbackState.local;
       this.checkDustTrigger(this.localSlot, localState.x, localState.grounded);
@@ -394,21 +452,22 @@ export class HeadBallScene extends Phaser.Scene {
         dtSeconds
       );
 
-      const remoteState = rollbackState.remote;
-      this.checkDustTrigger(remoteSlot, remoteState.x, remoteState.grounded);
+      const remoteSnap = sampled.players[remoteSlot];
+      const remoteSource = remoteSnap ?? rollbackState.remote;
+      this.checkDustTrigger(remoteSlot, remoteSource.x, remoteSource.grounded);
       this.applyPlayerVisual(
         remoteSlot,
-        remoteState.x,
-        remoteState.y,
-        remoteState.vx,
-        remoteState.grounded,
-        remoteState.facing,
-        remoteState.kickAnimMs,
+        remoteSource.x,
+        remoteSource.y,
+        remoteSource.vx,
+        remoteSource.grounded,
+        remoteSource.facing,
+        remoteSource.kickAnimMs,
         bx,
         by,
         dtSeconds
       );
-    } else if (sampled) {
+    } else {
       const localSnap = sampled.players[this.localSlot];
       if (localSnap) {
         this.checkDustTrigger(this.localSlot, localSnap.x, localSnap.grounded);
@@ -479,19 +538,54 @@ export class HeadBallScene extends Phaser.Scene {
     // Emit debug metrics at ~10 Hz
     if (this.bridge && nowPerf - this.lastDebugEmitMs >= 100) {
       this.lastDebugEmitMs = nowPerf;
+      const snapTel = this.snapshotBuffer.getTelemetry();
+      const totalSnapExpected = this.snapshotReceivedCount + snapTel.missingIntervals;
+      const packetLossPct =
+        totalSnapExpected > 0 ? (snapTel.missingIntervals / totalSnapExpected) * 100 : 0;
+      const assessment = classifyNetworkProfile({
+        rttMs: this.currentRttMs,
+        jitterMs: this.clockSync.getJitterMs(),
+        packetLossPct,
+        underruns: snapTel.underrunCount,
+      });
+      this.snapshotBuffer.setExtrapCeilingMs(assessment.conservativeExtrapCeilingMs);
+
+      const simTel = this.lastSnapshot?.simTelemetry;
       this.bridge.onDebugMetrics({
-        fps: this.targetFps !== null ? this.measuredRenderFps : Math.round(this.game.loop.actualFps || 60),
+        fps:
+          this.targetFps !== null
+            ? this.measuredRenderFps
+            : Math.round(this.game.loop.actualFps || 60),
         targetFps: this.targetFps,
+        networkProfile: assessment.profile,
+        networkProfileLabel: assessment.label,
         tickRateHz: this.tickRateHz,
         snapshotRateHz: this.snapshotRateHz,
         rttMs: this.currentRttMs,
+        minRttMs: this.clockSync.getMinRttMs(),
         jitterMs: this.clockSync.getJitterMs(),
-        interpDelayMs: this.snapshotBuffer.getEffectiveDelayMs(),
+        clockOffsetMs: this.clockSync.getClockOffsetMs(),
+        offsetConfidence: this.clockSync.getOffsetConfidence(),
+        interpDelayMs: snapTel.effectiveDelayMs,
         serverTick: this.lastSnapshot?.tick ?? 0,
         snapshotAgeMs: this.snapshotBuffer.getSnapshotAgeMs(nowPerf),
+        underrunCount: snapTel.underrunCount,
+        missingIntervals: snapTel.missingIntervals,
+        extrapolationMs: snapTel.extrapolationMs,
         reconciliationError: Number(this.predictor.getReconciliationError().toFixed(3)),
-        tickDurationMs: this.lastSnapshot?.tickDurationMs ?? 0,
-        droppedTicks: this.lastSnapshot?.droppedTicks ?? 0,
+        ballCorrectionDistance: Number(this.predictor.getBallCorrectionDistance().toFixed(3)),
+        replayDepth: this.predictor.getReplayDepth(),
+        tickDurationMs: simTel?.tickDurationMs ?? this.lastSnapshot?.tickDurationMs ?? 0,
+        loopLatenessMs: simTel?.loopLatenessMs ?? 0,
+        simDebtMs: simTel?.debtMs ?? 0,
+        stepsPerIteration: simTel?.stepsPerIteration ?? 0,
+        overloadCount: simTel?.overloadCount ?? 0,
+        droppedTicks: simTel?.droppedTicks ?? this.lastSnapshot?.droppedTicks ?? 0,
+        inputAgeMs: simTel?.inputAgeMs ?? 0,
+        inputQueueDepth: simTel?.inputQueueDepth ?? 0,
+        kickAccepted: simTel?.kickAccepted ?? 0,
+        kickRejected: simTel?.kickRejected ?? 0,
+        kickPostTouchInvalidated: simTel?.kickPostTouchInvalidated ?? 0,
         pendingInputs: this.predictor.getPendingCount(),
       });
     }
@@ -505,6 +599,7 @@ export class HeadBallScene extends Phaser.Scene {
 
     const accepted = this.snapshotBuffer.push(snapshot, nowPerf);
     if (!accepted) return;
+    this.snapshotReceivedCount += 1;
 
     this.lastSnapshot = snapshot;
     this.currentPhase = snapshot.phase;

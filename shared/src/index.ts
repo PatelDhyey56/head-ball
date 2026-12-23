@@ -3,4 +3,5 @@ export * from './PhysicsWorld.js';
 export * from './protocol.js';
 export * from './roomCode.js';
 export * from './simulation.js';
+export * from './telemetry.js';
 export * from './validation.js';

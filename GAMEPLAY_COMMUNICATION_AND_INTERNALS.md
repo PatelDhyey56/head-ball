@@ -91,7 +91,8 @@ Synchronized automatically by Colyseus **only when room metadata changes** (phas
 
 | Message | Payload | When Sent |
 |---|---|---|
-| `input` | `{ seq, move (-1\|0\|1), jump, kick, clientTime, targetTick?, viewTick? }` | Every fixed 60 Hz simulation step while `phase === 'PLAYING'` and unpaused. |
+| `input` | `{ seq, move (-1\|0\|1), jump, kick, clientTime, targetTick?, viewTick? }` | Coalesced continuous control state sent during `PLAYING` (`kick: false` when paired with `action`). |
+| `action` | `{ actionId, type ('KICK' \| 'JUMP_PRESS'), clientTime, clientTick?, viewTick? }` | Sent immediately on kick/jump rising edges; deduplicated by `actionId` on server. |
 | `ready` | `{ ready: boolean }` | In `LobbyScreen` when toggling `READY` / `NOT READY`. |
 | `rematch` | `{ request: boolean }` | On post-match `ENDED` modal to request/cancel rematch (`2/2`). |
 | `ping` | `{ clientTime }` | Immediately on join and every `500 ms` while connected (`App.tsx`). |
@@ -102,9 +103,9 @@ Synchronized automatically by Colyseus **only when room metadata changes** (phas
 
 | Message | Payload | When Sent |
 |---|---|---|
-| `snapshot` | `{ tick, serverTime, phase, timeRemainingMs, countdownMs, scores, players, ball, pausedForDisconnect, tickDurationMs?, droppedTicks? }` | Tick-aligned at `SNAPSHOT_RATE_HZ` (`30 Hz` default) and immediately on critical transitions (kickoff, goal, disconnect pause, match end, reconnect). Each `PlayerSnapshot` includes `{ slot, sessionId, x, y, vx, vy, grounded, facing, move, kickCooldownMs, kickAnimMs, ackSeq, connected }`. |
+| `snapshot` | `{ tick, serverTime, phase, timeRemainingMs, countdownMs, scores, players, ball, pausedForDisconnect, simTelemetry? }` | Tick-aligned at `SNAPSHOT_RATE_HZ` (`30 Hz` default) and immediately on critical transitions (kickoff, goal, disconnect pause, match end, reconnect). Includes server simulation debt, overload, and kick fairness counters in `simTelemetry`. |
 | `event` | `MATCH_STARTED \| BALL_KICKED \| PLAYER_JUMPED \| GOAL_SCORED \| MATCH_ENDED` | Broadcast immediately on the tick the event occurs, each carrying a unique monotonic `id` for audio/VFX deduplication. |
-| `pong` | `{ clientTime, serverTime, serverTick }` | Immediate reply to `ping` for RTT & `ClockSync` calibration. |
+| `pong` | `{ clientTime, serverReceiveTime, serverTime, serverTick }` | NTP-style 4-timestamp reply to `ping` for `ClockSync` RTT, variance, and clock offset calibration. |
 
 ### 2.3 Full Match Lifecycle Flow
 
@@ -164,16 +165,14 @@ sequenceDiagram
    * **Unexpected drop (`consented = false`):** Pauses the match (`pausedForDisconnect = true`), starts a `15s` grace window (`allowReconnection`), and if the client reconnects using its `reconnectionToken`, resumes seamlessly with an immediate full `snapshot`; otherwise awards `FORFEIT` victory when grace expires.
 
 ### 3.2 Authoritative Simulation Loop (`HeadBallRoom.ts`, `MatchEngine.ts`)
-1. **Fixed 60 Hz Accumulator:** `HeadBallRoom.startSimulationLoop()` runs on a high-frequency interval (`~8 ms` at 60 Hz) accumulating `performance.now()` wall time and stepping `engine.stepTick()` in exact `16.67 ms` increments, capped at `MAX_SIMULATION_STEPS_PER_FRAME = 5` to prevent CPU spirals (`droppedTicks` and `tickDurationMs` are reported in snapshots).
-2. **Sequential Input Queue & Rate Protection (`MatchEngine.acceptInput`):**
-   * Validates every `PlayerInputMessage` via `validatePlayerInput()`.
-   * Enforces burst-tolerant rate limiting (`MAX_INPUT_RATE_PER_SEC = 240`) and rejects duplicate/stale `seq <= lastAckSeq`.
-   * Schedules `targetTick` into `[tick + 1, tick + MAX_INPUT_LEAD_TICKS]` (`6` ticks). When the queue is empty, inputs run immediately on `tick + 1` (minimum latency); when TCP jitter causes multiple inputs to arrive in one burst, they are placed sequentially on `nextTick, nextTick + 1, ...` instead of overwriting each other.
-   * Expires stale held inputs after `INPUT_TIMEOUT_MS = 500 ms` so a stalled/disconnected client does not run endlessly.
+1. **Fixed 60 Hz Accumulator with Debt Protection:** `HeadBallRoom.startSimulationLoop()` runs on a high-frequency interval (`~8 ms` at 60 Hz) accumulating `performance.now()` wall time and stepping `engine.stepTick()` in exact `16.67 ms` increments, bounded to `MAX_SIMULATION_STEPS_PER_FRAME = 5` steps per cycle while retaining bounded debt up to `MAX_SIMULATION_DEBT_MS = 500 ms` so transient spikes catch up across 2–3 iterations instead of losing simulation time. Sustained debt >= `SIMULATION_DEBT_WARN_MS` (`85 ms`) increments `overloadCount`, logs warnings, and exports `tickDurationMs`, `loopLatenessMs`, `debtMs`, `stepsPerIteration`, and `droppedTicks` via `simTelemetry`.
+2. **Coalesced Continuous Input & Deduplicated Discrete Actions (`MatchEngine.acceptInput`, `MatchEngine.acceptAction`):**
+   * Continuous `PLAYER_INPUT` validates via `validatePlayerInput()`, enforces burst-tolerant rate limiting (`MAX_INPUT_RATE_PER_SEC = 240`), rejects duplicate/stale `seq <= lastAckSeq`, and **coalesces superseded movement states** to the newest valid intent without replaying obsolete movements on delayed TCP bursts, expiring held controls after `INPUT_TIMEOUT_MS = 500 ms`.
+   * Discrete `PLAYER_ACTION` (`KICK` / `JUMP_PRESS`) validates via `validatePlayerAction()`, deduplicates `actionId` against a bounded `MAX_SEEN_ACTION_IDS = 128` window, enforces `MAX_ACTION_AGE_MS = 260 ms` and active `PLAYING` phase bounds, and cannot be overwritten by trailing movement packets.
 3. **Physics, Simultaneous Kicks & Lag Compensation (`PhysicsWorld.ts`, `MatchEngine.ts`):**
-   * Uses a bounded `stateHistory` ring (`MAX_STATE_HISTORY = 32` ticks).
+   * Uses a bounded `stateHistory` ring (`MAX_STATE_HISTORY = 32` ticks) tagged with `resetGeneration` segment boundaries.
    * Calls `stepPlayerKinematics()` for both players, evaluates kicks symmetrically against the pre-step ball position, and combines simultaneous same-tick kicks deterministically without slot-order bias.
-   * **Bounded Kick Lag Compensation:** If a high-ping player's kick misses the current ball by a narrow margin, `resolveLagCompensatedBall(viewTick)` checks `stateHistory` up to `MAX_KICK_REWIND_MS = 180 ms` back—allowed only when the ball is still within `2.2 × KICK_RANGE`, no goal/reset occurred since `viewTick`, and the opponent has not already kicked the ball after `viewTick`.
+   * **Bounded Kick Lag Compensation:** If a high-ping player's kick misses the current ball by a narrow margin, `resolveLagCompensatedBall(viewTick, slot)` checks `stateHistory` up to `MAX_KICK_REWIND_MS = 180 ms` back—allowed only when the ball is still within `2.2 × KICK_RANGE`, within the same `resetGeneration` segment (never across goals/kickoffs/resets), and not invalidated by an opponent touch or kick after `viewTick` (`POST_TOUCH_INVALIDATED`).
    * **Authoritative Goals:** Triggered only during `PLAYING` when both the Rapier goal sensor intersects the ball and the full ball radius has crossed the goal line (`PITCH_LEFT_X` / `PITCH_RIGHT_X`) below `GOAL_TOP_Y + CROSSBAR_RADIUS`.
 
 ---
@@ -190,19 +189,19 @@ sequenceDiagram
   * React HUD state (`hudSnapshot`) updates only when `getHudSignature()` changes (phase, pause, score, or whole-second clock digit ~1 Hz).
 
 ### 4.2 Client Simulation, Rollback & Rendering (`HeadBallScene.ts`, `RollbackPredictor.ts`, `SnapshotBuffer.ts`, `ClockSync.ts`)
-1. **Clock Calibration (`ClockSync.ts`):**
-   * Polls `ping`/`pong` every `500 ms` and blends `WorldSnapshot.tick` to estimate both current server tick (`estimateServerTick`) and expected arrival tick (`estimateArrivalTick = serverTick + RTT/2`).
-2. **Full-World Rollback & Client Ball Prediction (`RollbackPredictor.ts`):**
+1. **NTP 4-Timestamp Clock Calibration & Network Profiles (`ClockSync.ts`, `telemetry.ts`):**
+   * Polls `ping`/`pong` every `500 ms` using NTP-style 4 timestamps (`T1`, `T2 = serverReceiveTime`, `T3 = serverTime`, `T4`) with outlier filtering to track `rttMs`, `minRttMs`, `jitterMs`, `rttVarianceMs`, `clockOffsetMs`, and `offsetConfidence`, and classifies live connections (`STABLE` to `SEVERE`) via `classifyNetworkProfile()`.
+2. **Hybrid Local/Ball Prediction + Buffered Remote Opponent (`RollbackPredictor.ts`, `SnapshotBuffer.ts`):**
    * During active `PLAYING` (unpaused), `HeadBallScene` runs fixed `60 Hz` steps via `RollbackPredictor.stepLocalInput()`:
-     * Predicts **local player + ball + opponent** (using opponent's latest `move` from `PlayerSnapshot`) through the exact same Rapier 2D `PhysicsWorld` used on the server.
-     * Local kicks and jumps launch the ball and play audio/VFX at **frame 0** (0 ms perceived delay), while `SoundSynthesizer.markEventHandled()` suppresses duplicate server confirmations.
-     * Stamps `targetTick` and `viewTick` on outgoing `PlayerInputMessage`.
+     * Dispatches discrete `PLAYER_ACTION` messages (`KICK`, `JUMP_PRESS` with unique `actionId`) on rising edges alongside coalesced continuous `PLAYER_INPUT` state (`move`, held `jump`).
+     * Predicts **local player + ball** at **frame 0** through the exact same Rapier 2D `PhysicsWorld` used on the server, while **rendering the remote opponent from `SnapshotBuffer`** (interpolated between two buffered authoritative snapshots with conservative caps) instead of extrapolating stale opponent `move` predictions.
+     * Local kicks and jumps launch the ball and play audio/VFX immediately, while `SoundSynthesizer.markEventHandled()` suppresses duplicate server confirmations.
    * When an authoritative `WorldSnapshot` arrives:
-     * Restores `PhysicsWorld` to `snapshot.tick`, removes acknowledged inputs `<= ackSeq`, updates opponent `move`, and fast-forwards up to `MAX_ROLLBACK_REPLAY_TICKS = 32` unacknowledged inputs.
-     * Smooths any misprediction deltas on local player, remote player, and ball using exponential `visualOffsets` (filtering sub-`1.5 cm` noise and snapping cleanly on `>= 2.8–3.5 m` goal/kickoff resets).
+     * Restores `PhysicsWorld` to `snapshot.tick`, removes acknowledged inputs `<= ackSeq`, and fast-forwards up to `MAX_ROLLBACK_REPLAY_TICKS = 32` unacknowledged local inputs.
+     * Smooths any misprediction deltas on local player and ball using exponential `visualOffsets` (filtering sub-`1.5 cm` noise and snapping cleanly on `>= 2.8–3.5 m` goal/kickoff resets).
    * **Sub-Step Render Interpolation (`renderAlpha`):** `HeadBallScene.update()` computes `renderAlpha = inputAccumulatorMs / fixedStepMs` and calls `RollbackPredictor.getRenderState(renderAlpha)` to blend `prevState → currState`, eliminating 0-step / 2-step 60 Hz VSync micro-judder.
-3. **Non-`PLAYING` Interpolation (`SnapshotBuffer.ts`):**
-   * During `COUNTDOWN`, `GOAL_PAUSE`, `ENDED`, `pausedForDisconnect`, or before WASM finishes warming up, `SnapshotBuffer` smoothly interpolates snapshots using an adaptive delay (`45–220 ms`) scaled by snapshot interval, RTT (`>= 80 ms`), and jitter, re-spaces timestamps after >220 ms stalls, and applies physics-aware bounded extrapolation (`MAX_EXTRAPOLATION_MS = 150 ms`).
+3. **Adaptive Interpolation & Extrapolation Telemetry (`SnapshotBuffer.ts`, `HeadBallScene.ts`):**
+   * Continuously samples remote opponents during play and the full world outside `PLAYING` (`COUNTDOWN`, `GOAL_PAUSE`, `ENDED`, `pausedForDisconnect`) using an adaptive RTT-, snapshot-interval-, and jitter-aware buffer (`45–220 ms`), re-spacing timestamps after `>220 ms` stalls, capping player extrapolation conservatively (`<= 95 ms`, ball `<= 150 ms`), and tracking `underrunCount`, `missingIntervals`, and `maxExtrapCeilingHits`.
 4. **Offline Practice Mode (`LocalPracticeTransport.ts`):**
    * Runs on `requestAnimationFrame` (with `setInterval` fallback if backgrounded), processes 1 queued local input per tick with honest `ackSeq` and bot `move`, and delegates physics to the shared Rapier 2D `PhysicsWorld`.
 

@@ -102,9 +102,11 @@ export class RollbackPredictor {
   private pendingInputs: QueuedInput[] = [];
   private lastAckedJump = false;
   private lastAckedKick = false;
-  private lastRemoteMove: MoveDirection = 0;
   private predictedTick = 0;
   private lastReconciliationError = 0;
+  private lastBallCorrectionDistance = 0;
+  private lastReplayDepth = 0;
+  private lastWasResetCorrection = false;
 
   private localState: PlayerKinematicsState;
   private remoteState: PlayerKinematicsState;
@@ -161,6 +163,9 @@ export class RollbackPredictor {
     this.lastAckedJump = false;
     this.lastAckedKick = false;
     this.lastReconciliationError = 0;
+    this.lastBallCorrectionDistance = 0;
+    this.lastReplayDepth = 0;
+    this.lastWasResetCorrection = false;
     this.localOffset = { x: 0, y: 0 };
     this.remoteOffset = { x: 0, y: 0 };
     this.ballOffset = { x: 0, y: 0 };
@@ -187,7 +192,6 @@ export class RollbackPredictor {
     }
 
     if (remoteSnap) {
-      this.lastRemoteMove = remoteSnap.move ?? 0;
       this.remoteState = {
         x: remoteSnap.x,
         y: remoteSnap.y,
@@ -201,7 +205,6 @@ export class RollbackPredictor {
         prevKickInput: false,
       };
     } else {
-      this.lastRemoteMove = 0;
       this.remoteState = createInitialKinematics(this.remoteSlot);
     }
 
@@ -250,7 +253,13 @@ export class RollbackPredictor {
 
     if (this.physics) {
       const localCmd = { move: input.move, jump: input.jump, kick: input.kick };
-      const remoteCmd = { move: this.lastRemoteMove, jump: false, kick: false };
+      // Per Section 4.2: do not predict remote opponent intent from old move inputs;
+      // opponent position is rendered from buffered snapshots instead.
+      const remoteCmd: { move: MoveDirection; jump: boolean; kick: boolean } = {
+        move: 0,
+        jump: false,
+        kick: false,
+      };
       const inputs: [typeof localCmd, typeof remoteCmd] =
         this.localSlot === 0 ? [localCmd, remoteCmd] : [remoteCmd, localCmd];
 
@@ -267,7 +276,7 @@ export class RollbackPredictor {
 
       const remoteRes = stepPlayerKinematics(
         this.remoteState,
-        { move: this.lastRemoteMove, jump: false, kick: false },
+        { move: 0, jump: false, kick: false },
         this.fixedDtSeconds,
         true
       );
@@ -296,6 +305,8 @@ export class RollbackPredictor {
     const prevRendered = this.getRenderState(renderAlpha);
     const prevLocalRawX = this.localState.x;
     const prevLocalRawY = this.localState.y;
+    const prevBallRawX = this.ballState.x;
+    const prevBallRawY = this.ballState.y;
     const prevLocalVisX = prevRendered.local.x;
     const prevLocalVisY = prevRendered.local.y;
     const prevRemoteVisX = prevRendered.remote.x;
@@ -309,8 +320,6 @@ export class RollbackPredictor {
       this.lastAckedJump = acked.message.jump;
       this.lastAckedKick = acked.message.kick;
     }
-
-    this.lastRemoteMove = remoteSnap?.move ?? 0;
 
     const replayQueue =
       this.pendingInputs.length > MAX_ROLLBACK_REPLAY_TICKS
@@ -343,7 +352,11 @@ export class RollbackPredictor {
           jump: queued.message.jump,
           kick: queued.message.kick,
         };
-        const remoteCmd = { move: this.lastRemoteMove, jump: false, kick: false };
+        const remoteCmd: { move: MoveDirection; jump: boolean; kick: boolean } = {
+          move: 0,
+          jump: false,
+          kick: false,
+        };
         const inputs: [typeof localCmd, typeof remoteCmd] =
           this.localSlot === 0 ? [localCmd, remoteCmd] : [remoteCmd, localCmd];
         this.physics.step(inputs, false);
@@ -393,7 +406,7 @@ export class RollbackPredictor {
         ).state;
         nextRemote = stepPlayerKinematics(
           nextRemote,
-          { move: this.lastRemoteMove, jump: false, kick: false },
+          { move: 0, jump: false, kick: false },
           this.fixedDtSeconds,
           true
         ).state;
@@ -407,10 +420,16 @@ export class RollbackPredictor {
     this.prevRemoteState = { ...this.remoteState };
     this.prevBallState = { ...this.ballState };
     this.predictedTick = snapshot.tick + replayQueue.length;
+    this.lastReplayDepth = replayQueue.length;
     this.lastReconciliationError = Math.hypot(
       this.localState.x - prevLocalRawX,
       this.localState.y - prevLocalRawY
     );
+    this.lastBallCorrectionDistance = Math.hypot(
+      this.ballState.x - prevBallRawX,
+      this.ballState.y - prevBallRawY
+    );
+    this.lastWasResetCorrection = snapImmediate || this.lastBallCorrectionDistance > 3.5;
 
     applyVisualOffset(
       this.localOffset,
@@ -507,6 +526,18 @@ export class RollbackPredictor {
 
   getReconciliationError(): number {
     return this.lastReconciliationError;
+  }
+
+  getBallCorrectionDistance(): number {
+    return this.lastBallCorrectionDistance;
+  }
+
+  getReplayDepth(): number {
+    return this.lastReplayDepth;
+  }
+
+  wasLastCorrectionReset(): boolean {
+    return this.lastWasResetCorrection;
   }
 
   getPendingCount(): number {
