@@ -1,13 +1,6 @@
-import { Client, type Room } from 'colyseus.js';
-import {
-  CLIENT_MESSAGES,
-  HEAD_BALL_ROOM_NAME,
-  SERVER_MESSAGES,
-  type PongMessage,
-  type ResolveRoomResponse,
-  type WorldSnapshot,
-} from '@headball/shared';
+import type { WorldSnapshot } from '@headball/shared';
 import { startHeadBallServer } from '../index.js';
+import { NativeUdpClient } from './NativeUdpClient.js';
 
 const ROOM_COUNT = Number.parseInt(process.env.LOADTEST_ROOMS || '10', 10);
 const RUN_DURATION_MS = Number.parseInt(process.env.LOADTEST_DURATION_MS || '4000', 10);
@@ -15,15 +8,15 @@ const RUN_DURATION_MS = Number.parseInt(process.env.LOADTEST_DURATION_MS || '400
 async function runLoadTest(): Promise<void> {
   const server = await startHeadBallServer({
     port: 0,
+    udpPort: 0,
     matchDurationMs: 30_000,
     tickRateHz: 60,
     snapshotRateHz: 20,
   });
 
-  const httpBase = `http://${server.connectHost}:${server.port}`;
   const wsBase = `ws://${server.connectHost}:${server.port}`;
 
-  const roomsToCleanup: Room[] = [];
+  const clientsToCleanup: NativeUdpClient[] = [];
   let totalSnapshots = 0;
   let maxTickDurationMs = 0;
   let maxDroppedTicks = 0;
@@ -34,31 +27,15 @@ async function runLoadTest(): Promise<void> {
 
     const pairs = await Promise.all(
       Array.from({ length: ROOM_COUNT }, async (_, idx) => {
-        const c1 = new Client(wsBase);
-        const c2 = new Client(wsBase);
-        const r1 = await c1.create(HEAD_BALL_ROOM_NAME, { nickname: `BotA_${idx}` });
+        const c1 = new NativeUdpClient(wsBase, server.connectHost);
+        const c2 = new NativeUdpClient(wsBase, server.connectHost);
+        const s1 = await c1.createRoom(`BotA_${idx}`);
+        await c2.joinByCode(s1.roomCode, `BotB_${idx}`);
 
-        // Wait briefly for roomCode in state
-        await new Promise<void>((resolve) => {
-          if ((r1.state as { roomCode?: string })?.roomCode) {
-            resolve();
-            return;
-          }
-          r1.onStateChange.once(() => resolve());
-        });
+        clientsToCleanup.push(c1, c2);
 
-        const code = (r1.state as { roomCode: string }).roomCode;
-        const resolveRes = await fetch(`${httpBase}/api/rooms/${code}`);
-        const resolved = (await resolveRes.json()) as ResolveRoomResponse;
-        const r2 = await c2.joinById(resolved.roomId, {
-          nickname: `BotB_${idx}`,
-          roomCode: code,
-        });
-
-        roomsToCleanup.push(r1, r2);
-
-        const trackRoom = (r: Room) => {
-          r.onMessage(SERVER_MESSAGES.SNAPSHOT, (snap: WorldSnapshot) => {
+        const trackClient = (client: NativeUdpClient) => {
+          client.onSnapshot((snap: WorldSnapshot) => {
             totalSnapshots += 1;
             if (snap.tickDurationMs && snap.tickDurationMs > maxTickDurationMs) {
               maxTickDurationMs = snap.tickDurationMs;
@@ -67,43 +44,48 @@ async function runLoadTest(): Promise<void> {
               maxDroppedTicks = snap.droppedTicks;
             }
           });
-          r.onMessage(SERVER_MESSAGES.PONG, (pong: PongMessage) => {
+          client.onPong((pong) => {
             rttSamples.push(Math.max(0, performance.now() - pong.clientTime));
           });
-          r.onMessage(SERVER_MESSAGES.EVENT, () => {});
         };
 
-        trackRoom(r1);
-        trackRoom(r2);
+        trackClient(c1);
+        trackClient(c2);
 
-        r1.send(CLIENT_MESSAGES.READY, { ready: true });
-        r2.send(CLIENT_MESSAGES.READY, { ready: true });
-        return { r1, r2 };
+        c1.sendReady(true);
+        c2.sendReady(true);
+        return { c1, c2 };
       })
     );
 
-    // Wait for 3s countdown + active play window
     let seq = 1;
+    let actionId = 1;
     const inputInterval = setInterval(() => {
       const move = seq % 60 < 30 ? 1 : -1;
       for (const pair of pairs) {
-        pair.r1.send(CLIENT_MESSAGES.INPUT, {
+        if (seq % 45 === 0) {
+          pair.c1.sendAction({ actionId: actionId++, type: 'JUMP_PRESS', clientTime: Date.now() });
+        }
+        if (seq % 30 === 0) {
+          pair.c1.sendAction({ actionId: actionId++, type: 'KICK', clientTime: Date.now() });
+        }
+        pair.c1.sendInput({
           seq,
           move,
           jump: seq % 45 === 0,
-          kick: seq % 30 === 0,
+          kick: false,
           clientTime: Date.now(),
         });
-        pair.r2.send(CLIENT_MESSAGES.INPUT, {
+        pair.c2.sendInput({
           seq,
           move: (move * -1) as -1 | 1,
           jump: seq % 50 === 0,
-          kick: seq % 35 === 0,
+          kick: false,
           clientTime: Date.now(),
         });
       }
       if (seq % 30 === 0) {
-        pairs[0]?.r1.send(CLIENT_MESSAGES.PING, { clientTime: performance.now() });
+        pairs[0]?.c1.sendPing({ clientTime: performance.now() });
       }
       seq += 1;
     }, 16);
@@ -120,11 +102,13 @@ async function runLoadTest(): Promise<void> {
     console.log(
       JSON.stringify(
         {
+          status: 'PASS',
+          transport: 'native_dgram_udp',
           rooms: ROOM_COUNT,
           clients: ROOM_COUNT * 2,
           elapsedMs,
-          totalSnapshotsReceived: totalSnapshots,
-          maxTickDurationMs: Number(maxTickDurationMs.toFixed(3)),
+          totalSnapshots,
+          maxTickDurationMs,
           maxDroppedTicks,
           avgRttMs,
         },
@@ -133,12 +117,12 @@ async function runLoadTest(): Promise<void> {
       )
     );
   } finally {
-    await Promise.allSettled(roomsToCleanup.map((r) => r.leave(true)));
+    await Promise.allSettled(clientsToCleanup.map((c) => c.leave(true)));
     await server.close();
   }
 }
 
 runLoadTest().catch((err) => {
-  console.error(err);
+  console.error('Load test failed:', err);
   process.exit(1);
 });

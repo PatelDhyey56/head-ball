@@ -1,16 +1,15 @@
 import http from 'node:http';
-import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
-import { Server, matchMaker } from '@colyseus/core';
-import { WebSocketTransport } from '@colyseus/ws-transport';
-import { HEAD_BALL_ROOM_NAME } from '@headball/shared';
+import { WebSocketServer } from 'ws';
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { logger } from './logger.js';
-import { HeadBallRoom } from './rooms/HeadBallRoom.js';
+import { NativeUdpServer } from './network/NativeUdpServer.js';
+import { WebRtcUdpBridge } from './network/WebRtcUdpBridge.js';
+import { RoomManager } from './rooms/RoomManager.js';
 import { roomRegistry } from './rooms/roomRegistry.js';
 import { ensureRapierInitialized } from './simulation/PhysicsWorld.js';
 
@@ -59,10 +58,14 @@ function isOriginAllowed(
 export interface StartedServer {
   app: express.Express;
   httpServer: http.Server;
-  gameServer: Server;
+  wss: WebSocketServer;
+  udpServer: NativeUdpServer;
+  webrtcBridge: WebRtcUdpBridge;
+  roomManager: RoomManager;
   host: string;
   connectHost: string;
   port: number;
+  udpPort: number;
   close: () => Promise<void>;
 }
 
@@ -128,12 +131,20 @@ export async function startHeadBallServer(
   app.options('*', corsMiddleware);
   app.use(express.json());
 
+  const udpServer = new NativeUdpServer();
+  const actualUdpPort = await udpServer.bind(config.udpHost, config.udpPort);
+  const webrtcBridge = new WebRtcUdpBridge(config.iceServers);
+  const roomManager = new RoomManager(config, udpServer, webrtcBridge);
+
   app.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
+      transport: 'udp+webrtc',
       activeRooms: roomRegistry.size(),
       tickRateHz: config.tickRateHz,
       snapshotRateHz: config.snapshotRateHz,
+      udpHost: config.udpHost,
+      udpPort: actualUdpPort,
       matchDurationMs: config.matchDurationMs,
       reconnectGraceSeconds: config.reconnectGraceSeconds,
     });
@@ -164,7 +175,7 @@ export async function startHeadBallServer(
     app.get('*', (req, res, next) => {
       if (
         req.path.startsWith('/api') ||
-        req.path.startsWith('/matchmake') ||
+        req.path.startsWith('/ws') ||
         req.path === '/health'
       ) {
         next();
@@ -179,52 +190,41 @@ export async function startHeadBallServer(
     socket.setNoDelay(true);
   });
 
-  // Ensure Colyseus /matchmake/* routes obey CLIENT_ORIGIN, same-hostname cross-port calls, and Chrome PNA preflights
-  matchMaker.controller.DEFAULT_CORS_HEADERS['Access-Control-Allow-Headers'] =
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control, Pragma';
-  matchMaker.controller.getCorsHeaders = (req: IncomingMessage) => {
-    const { allow, origin } = checkRequestOrigin(req);
-    const headers: Record<string, string> = {
-      Vary: 'Origin',
-    };
-    if (req.headers['access-control-request-private-network'] === 'true') {
-      headers['Access-Control-Allow-Private-Network'] = 'true';
-    }
-    if (allow) {
-      headers['Access-Control-Allow-Origin'] = origin || '*';
-      headers['Access-Control-Allow-Credentials'] = 'true';
-    } else {
-      headers['Access-Control-Allow-Origin'] = 'null';
-    }
-    return headers;
-  };
-
-  const gameServer = new Server({
-    transport: new WebSocketTransport({
-      server: httpServer,
-      perMessageDeflate: false,
-    }),
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    perMessageDeflate: false,
+    verifyClient: (info, callback) => {
+      const { allow } = checkRequestOrigin(info.req);
+      callback(allow, allow ? undefined : 403, allow ? undefined : 'Origin not allowed');
+    },
   });
 
-  gameServer.define(HEAD_BALL_ROOM_NAME, HeadBallRoom, {
-    configOverrides: config,
+  wss.on('connection', (ws) => {
+    roomManager.handleWsConnection(ws);
   });
 
-  await new Promise<void>((resolve) => {
-    httpServer.listen(config.port, config.host, () => resolve());
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => reject(err);
+    httpServer.once('error', onError);
+    httpServer.listen(config.port, config.host, () => {
+      httpServer.off('error', onError);
+      resolve();
+    });
   });
 
   const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  const actualHost = typeof addr === 'object' && addr && addr.address ? addr.address : config.host;
   const connectHost =
-    actualHost === '0.0.0.0' || actualHost === '::' || actualHost === '::1'
-      ? process.env.BACKEND_PUBLIC_HOST || '127.0.0.1'
-      : actualHost;
+    config.host === '0.0.0.0' || config.host === '::' || config.host === '[::]'
+      ? '127.0.0.1'
+      : config.host;
 
-  logger.info('Server', 'Head Ball backend server listening', {
-    backendHost: actualHost,
+  logger.info('Server', 'Head Ball UDP/WebRTC server listening', {
+    backendHost: config.host,
     backendPort: actualPort,
+    udpHost: config.udpHost,
+    udpPort: actualUdpPort,
     tickRateHz: config.tickRateHz,
     snapshotRateHz: config.snapshotRateHz,
   });
@@ -232,34 +232,52 @@ export async function startHeadBallServer(
   return {
     app,
     httpServer,
-    gameServer,
-    host: actualHost,
+    wss,
+    udpServer,
+    webrtcBridge,
+    roomManager,
+    host: config.host,
     connectHost,
     port: actualPort,
+    udpPort: actualUdpPort,
     close: async () => {
-      await gameServer.gracefullyShutdown(false);
+      await roomManager.disposeAll();
+      await webrtcBridge.closeAll();
+      await udpServer.close();
+      for (const wsClient of wss.clients) {
+        wsClient.terminate();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      httpServer.closeIdleConnections?.();
+      httpServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };
 }
 
 const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isEntrypoint) {
   startHeadBallServer()
     .then((started) => {
-      const shutdown = (signal: string) => {
-        logger.info('Server', `Received ${signal}, shutting down gracefully`);
-        started
-          .close()
-          .then(() => process.exit(0))
-          .catch(() => process.exit(1));
+      let shuttingDown = false;
+      const shutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        logger.info('Server', `Received ${signal}, shutting down cleanly`);
+        await started.close();
+        process.exit(0);
       };
-      process.once('SIGTERM', () => shutdown('SIGTERM'));
-      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => {
+        void shutdown('SIGTERM');
+      });
+      process.once('SIGINT', () => {
+        void shutdown('SIGINT');
+      });
     })
     .catch((err) => {
-      logger.error('Server', 'Fatal startup error', {
+      logger.error('Server', 'Failed to start server', {
         error: err instanceof Error ? err.message : String(err),
       });
       process.exit(1);

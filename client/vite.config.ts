@@ -89,7 +89,10 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': devBackendTarget,
         '/health': devBackendTarget,
-        '/matchmake': devBackendTarget,
+        '/ws': {
+          target: devBackendTarget.replace(/^http/, 'ws'),
+          ws: true,
+        },
       },
     },
     preview: {
@@ -98,7 +101,10 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': devBackendTarget,
         '/health': devBackendTarget,
-        '/matchmake': devBackendTarget,
+        '/ws': {
+          target: devBackendTarget.replace(/^http/, 'ws'),
+          ws: true,
+        },
       },
     },
   };

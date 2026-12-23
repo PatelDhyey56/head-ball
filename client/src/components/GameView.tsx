@@ -107,6 +107,7 @@ export function GameView({
   const [debugMetrics, setDebugMetrics] = useState<DebugMetrics>({
     fps: 60,
     targetFps: clientConfig.targetFps,
+    transportMode: transport.getTransportMode(),
     networkProfile: 'STABLE',
     networkProfileLabel: 'Stable',
     tickRateHz: roomState.tickRateHz || DEFAULT_TICK_RATE_HZ,

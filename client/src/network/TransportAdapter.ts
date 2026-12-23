@@ -1,4 +1,5 @@
 import type {
+  NetworkTransportMode,
   PlayerActionMessage,
   PlayerInputMessage,
   PongMessage,
@@ -25,7 +26,8 @@ export interface RoomSessionInfo {
 }
 
 /**
- * Transport boundary isolating gameplay/UI from the underlying networking implementation (Colyseus WebSockets).
+ * Transport boundary isolating gameplay/UI from underlying networking
+ * (WebRTC Unreliable UDP + signaling or Offline Bot Practice).
  */
 export interface GameTransport {
   createRoom(nickname: string, config?: RoomCreateConfig): Promise<RoomSessionInfo>;
@@ -33,6 +35,7 @@ export interface GameTransport {
   reconnectStoredSession(): Promise<RoomSessionInfo | null>;
   hasStoredSession(): { roomCode: string } | null;
   clearStoredSession(): void;
+  getTransportMode(): NetworkTransportMode;
 
   sendInput(input: PlayerInputMessage): void;
   sendAction(action: PlayerActionMessage): void;

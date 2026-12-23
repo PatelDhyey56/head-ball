@@ -30,6 +30,16 @@ export function DebugOverlay({
         <strong>
           {metrics.fps} {clientConfig.targetFps ? `(cap ${clientConfig.targetFps})` : '(Auto)'}
         </strong>
+        <span>Transport</span>
+        <strong>
+          {metrics.transportMode === 'WEBRTC_UDP'
+            ? 'UDP (WebRTC)'
+            : metrics.transportMode === 'NATIVE_DGRAM_UDP'
+              ? 'UDP (dgram)'
+              : metrics.transportMode === 'LOCAL_PRACTICE'
+                ? 'Offline Bot'
+                : 'WS Fallback'}
+        </strong>
         <span>Net Profile</span>
         <strong>{metrics.networkProfileLabel}</strong>
         <span>Server Tick / Snap</span>

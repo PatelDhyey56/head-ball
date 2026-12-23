@@ -4,10 +4,13 @@ services:
     restart: unless-stopped
     ports:
       - "${BACKEND_PORT:-${PORT:-2567}}:${BACKEND_PORT:-${PORT:-2567}}"
+      - "${UDP_PORT:-2568}:${UDP_PORT:-2568}/udp"
     environment:
       - NODE_ENV=production
       - BACKEND_PORT=${BACKEND_PORT:-${PORT:-2567}}
       - BACKEND_HOST=0.0.0.0
+      - UDP_PORT=${UDP_PORT:-2568}
+      - UDP_HOST=0.0.0.0
       - TICK_RATE_HZ=60
       - SNAPSHOT_RATE_HZ=30
       - MATCH_DURATION_MS=90000

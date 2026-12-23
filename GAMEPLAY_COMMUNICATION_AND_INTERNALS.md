@@ -11,8 +11,8 @@ The project is an npm-workspaces monorepo split into three packages:
 | Package | Path | Role |
 |---|---|---|
 | `@headball/shared` | `shared/` | Shared constants, TypeScript protocol contracts, input validation, room code utilities, deterministic player kinematics (`stepPlayerKinematics`, `computeKickImpulse`), and the shared Rapier 2D `PhysicsWorld`. |
-| `@headball/server` | `server/` | Authoritative multiplayer backend: Express HTTP endpoints, Colyseus WebSocket room lifecycle, `RoomRegistry`, fixed-step `MatchEngine`, and server-side `PhysicsWorld` (Rapier 2D WASM). |
-| `@headball/client` | `client/` | Browser client: React 19 UI shell, `ColyseusTransportAdapter` / `LocalPracticeTransport`, Phaser 3 `HeadBallScene`, `RollbackPredictor` (GGPO-style client rollback), `SnapshotBuffer`, `ClockSync`, and Web Audio `SoundSynthesizer`. |
+| `@headball/server` | `server/` | Authoritative multiplayer backend: Express HTTP endpoints, `/ws` signaling & room lifecycle (`RoomManager` / `MatchRoom`), native `node:dgram` UDP server (`NativeUdpServer`), `werift` WebRTC UDP bridge (`WebRtcUdpBridge`), `MatchEngine`, and server-side `PhysicsWorld` (Rapier 2D WASM). |
+| `@headball/client` | `client/` | Browser client: React 19 UI shell, `UdpTransportAdapter` (`RTCPeerConnection` unreliable/unordered UDP DataChannel + `/ws` signaling) / `LocalPracticeTransport`, Phaser 3 `HeadBallScene`, `RollbackPredictor`, `SnapshotBuffer`, `ClockSync`, and Web Audio `SoundSynthesizer`. |
 
 ```mermaid
 flowchart LR
@@ -20,20 +20,21 @@ flowchart LR
         React["React UI (Home / Lobby / GameView HUD)"]
         Sink["RealtimeSink Ref (Zero React Rerender)"]
         Scene["Phaser 3 HeadBallScene"]
-        RB["RollbackPredictor (Shared Rapier 2D)"]
-        SB["SnapshotBuffer (Non-PLAYING / Fallback)"]
-        Clock["ClockSync (RTT / Tick Est.)"]
-        Transport["GameTransport Interface"]
+        RB["RollbackPredictor (Local + Ball)"]
+        SB["SnapshotBuffer (Opponent + Pause)"]
+        Clock["ClockSync (NTP RTT / Tick Est.)"]
+        Transport["GameTransport (UdpTransportAdapter / LocalPractice)"]
     end
 
     subgraph Shared["@headball/shared"]
-        Proto["protocol.ts & constants.ts"]
+        Proto["protocol.ts, udpCodec.ts, telemetry.ts"]
         Kin["simulation.ts & PhysicsWorld.ts"]
     end
 
     subgraph Server["Backend (Node.js)"]
-        Express["Express HTTP (/health, /api/rooms/:code)"]
-        Room["HeadBallRoom (Colyseus)"]
+        Express["Express HTTP + /ws Signaling"]
+        Udp["NativeUdpServer (dgram) + WebRtcUdpBridge (werift)"]
+        Room["MatchRoom + RoomManager"]
         Engine["MatchEngine (60 Hz Loop)"]
         ServerPhys["PhysicsWorld (Shared Rapier 2D)"]
     end
@@ -44,7 +45,10 @@ flowchart LR
     Scene --> RB
     Scene --> SB
     Scene --> Clock
-    Transport <-->|"WebSocket + Schema + Messages"| Room
+    Transport <-- "Unreliable UDP (RTCDataChannel)" --> Udp
+    Transport <-- "WS Signaling & Reliable Control" --> Express
+    Udp --> Room
+    Express --> Room
     React -->|"HTTP GET (Room Resolve)"| Express
     Room --> Engine
     Engine --> ServerPhys
@@ -54,7 +58,7 @@ flowchart LR
 
 ### Dual-Mode Transport Boundary (`TransportAdapter.ts`)
 All UI and Phaser game code communicate strictly through the `GameTransport` interface (`client/src/network/TransportAdapter.ts`):
-* **Public / Online 1v1 (`ColyseusTransportAdapter`):** Connects over HTTP + Colyseus WebSockets to the authoritative Node.js backend.
+* **Public / Online 1v1 (`UdpTransportAdapter`):** Connects via `/ws` signaling + browser WebRTC unreliable/unordered UDP (`RTCDataChannel('udp', { ordered: false, maxRetransmits: 0 })`) to the authoritative Node.js backend (`NativeUdpServer` also accepts raw `node:dgram` UDP clients).
 * **Practice vs Bot (`LocalPracticeTransport`):** Runs 100% offline inside the browser with zero backend connection, using the exact same shared `PhysicsWorld` (Rapier 2D WASM) and an Easy/Medium/Hard AI bot.
 
 ---
@@ -62,32 +66,29 @@ All UI and Phaser game code communicate strictly through the `GameTransport` int
 ## 2. How Frontend & Backend Communicate
 
 ### 2.1 Endpoint Resolution & Environment Configuration
-* **Configuration (`server/src/config.ts`, `client/vite.config.ts`, `client/src/network/ColyseusAdapter.ts`):**
-  * Backend reads `BACKEND_HOST` (or `HOST`, default `0.0.0.0`) and `BACKEND_PORT` (or `PORT` / `SERVER_PORT`, default `2567`), prioritizing explicit shell env vars over root `.env`.
-  * Vite loads root `.env` (`envDir: '..'`) for `FRONTEND_HOST`, `FRONTEND_PORT` (or `VITE_PORT`, default `5173`), `FRONTEND_PREVIEW_PORT` (default `4173`), and `BACKEND_HOST` / `BACKEND_PORT` / `BACKEND_PUBLIC_HOST`, proxying `/api`, `/health`, and `/matchmake`.
-  * `ColyseusTransportAdapter.resolveEndpoints()` routes dev/preview HTTP & WebSocket connections to `VITE_BACKEND_HOST` (or active `window.location.hostname`) on `VITE_BACKEND_PORT`, and uses same-origin (`window.location.origin` / `ws(s)://window.location.host`) in production or HTTPS hosting.
+* **Configuration (`server/src/config.ts`, `client/vite.config.ts`, `client/src/network/UdpTransportAdapter.ts`):**
+  * Backend reads `BACKEND_HOST` (default `0.0.0.0`), `BACKEND_PORT` (default `2567`), `UDP_HOST` (defaults to `BACKEND_HOST`), `UDP_PORT` (default `2568`), and optional `ICE_SERVERS`, prioritizing explicit shell env vars over root `.env`.
+  * Vite loads root `.env` (`envDir: '..'`) for `FRONTEND_HOST`, `FRONTEND_PORT` (default `5173`), `FRONTEND_PREVIEW_PORT` (default `4173`), and `BACKEND_HOST` / `BACKEND_PORT`, proxying `/api`, `/health`, and `/ws`.
+  * `UdpTransportAdapter.resolveEndpoints()` routes dev/preview HTTP & `/ws` connections to `VITE_BACKEND_HOST` (or active `window.location.hostname`) on `VITE_BACKEND_PORT`, and uses same-origin in production hosting.
 * **CORS & Private Network Access (`server/src/index.ts`):**
-  * Both Express routes (`/health`, `/api/rooms/:code`) and Colyseus matchmaking (`/matchmake/*` via `matchMaker.controller.getCorsHeaders`) enforce `CLIENT_ORIGIN`, automatically allow same-hostname cross-port calls (e.g. `:5173` → `:2567`), set `Vary: Origin` and `Access-Control-Allow-Credentials: true`, and reply with `Access-Control-Allow-Private-Network: true` for Chromium LAN preflights.
+  * Express routes (`/health`, `/api/rooms/:code`) and `/ws` origin checks enforce `CLIENT_ORIGIN`, allow same-hostname cross-port calls (e.g. `:5173` → `:2567`), and reply with `Access-Control-Allow-Private-Network: true` for Chromium LAN preflights.
 
 ### 2.2 Communication Channels & Payloads
 
-Frontend and backend use **three complementary channels** so low-frequency metadata, high-frequency physics, and discrete sound/goal events do not block each other:
+Frontend and backend use **three complementary channels** so signaling/lifecycle, room metadata, and high-frequency physics never block each other:
 
 #### Channel A — HTTP REST (`Express`)
 | Endpoint | Direction | Purpose |
 |---|---|---|
-| `GET /health` | Client / Probe → Server | Returns `{ status: 'ok', activeRooms, tickRateHz, snapshotRateHz, matchDurationMs, reconnectGraceSeconds }`. |
+| `GET /health` | Client / Probe → Server | Returns `{ status: 'ok', transport: 'udp+webrtc', activeRooms, tickRateHz, snapshotRateHz, udpHost, udpPort, matchDurationMs, reconnectGraceSeconds }`. |
 | `GET /api/rooms/:code` | Client → Server | Validates the 6-character code (`RoomRegistry.resolve`) and returns `{ roomId, roomCode }`, or `400/404/409/410` with `{ code, message }`. |
 
-#### Channel B — Colyseus Schema State (`HeadBallSchema.ts`)
-Synchronized automatically by Colyseus **only when room metadata changes** (phase, whole-second timer, score, ready status, connection status):
-* `HeadBallSchema`: `roomCode`, `phase` (`WAITING | COUNTDOWN | PLAYING | GOAL_PAUSE | ENDED`), `countdownSeconds`, `timeRemainingMs`, `winnerSlot` (`0 | 1 | -1`), `endReason` (`NONE | TIME_UP | FORFEIT`), `pausedForDisconnect`, `tickRateHz`, `snapshotRateHz`, `players` (`MapSchema<PlayerMetaSchema>`).
-* `PlayerMetaSchema`: `sessionId`, `slot` (`0 | 1`), `score`, `nickname`, `ready`, `connected`, `rematchRequested`, `reconnectDeadlineMs`.
-* *Security note:* Colyseus `reconnectionToken` is private per client connection and stored only in that browser tab's `sessionStorage` (`headball_reconnect_session_v1`); it is never placed into `HeadBallSchema`.
+#### Channel B — Reliable `/ws` Signaling & Room Lifecycle (`RoomManager.ts`, `MatchRoom.ts`)
+Handles `CREATE_ROOM`, `JOIN_ROOM`, `RECONNECT_ROOM`, `READY`, `REMATCH`, `RESYNC`, `CONFIG`, `LEAVE`, WebRTC SDP/ICE signaling (`RTC_OFFER`, `RTC_ANSWER`, `RTC_ICE`), `ROOM_STATE` broadcasts, and guaranteed delivery for critical events (`MATCH_STARTED`, `GOAL_SCORED`, `MATCH_ENDED`). Fallback UDP payloads flow here only until the UDP channel opens or if blocked by firewall.
 
-#### Channel C — Real-Time Colyseus Messages (`shared/src/protocol.ts`)
+#### Channel C — Unreliable Unordered UDP (`NativeUdpServer.ts` `node:dgram` & `WebRtcUdpBridge.ts` `RTCDataChannel`, `udpCodec.ts`)
 
-**Client → Server (`CLIENT_MESSAGES`):**
+**Client → Server (`UdpWirePacket` / `ControlClientMessage` fallback):**
 
 | Message | Payload | When Sent |
 |---|---|---|
@@ -112,60 +113,58 @@ Synchronized automatically by Colyseus **only when room metadata changes** (phas
 ```mermaid
 sequenceDiagram
     participant P1 as Player 1 (Browser)
-    participant S as Backend (Express + HeadBallRoom)
+    participant S as Backend (Express + MatchRoom + UDP)
     participant P2 as Player 2 (Browser)
 
-    P1->>S: Colyseus create("head_ball", { nickname })
-    S-->>P1: RoomState { roomCode: "ABC234", slot: 0 }
-    Note over P1: Displays QR Invite + Room Code
+    P1->>S: WS CREATE_ROOM { nickname }
+    S-->>P1: WS ROOM_JOINED { roomCode: "ABC234", udpToken, udpPort, iceServers }
+    P1<-->S: WS RTC_OFFER / RTC_ANSWER / RTC_ICE -> WebRTC Unreliable UDP Open
 
-    P2->>S: GET /api/rooms/ABC234
-    S-->>P2: { roomId, roomCode }
-    P2->>S: Colyseus joinById(roomId, { nickname, roomCode })
-    S-->>P1: Schema update (2/2 players)
-    S-->>P2: Schema update (2/2 players)
+    P2->>S: GET /api/rooms/ABC234 -> { roomId, roomCode }
+    P2->>S: WS JOIN_ROOM { roomCode, nickname }
+    P2<-->S: WS RTC_OFFER / RTC_ANSWER / RTC_ICE -> WebRTC Unreliable UDP Open
 
-    P1->>S: ready { ready: true }
-    P2->>S: ready { ready: true }
-    Note over S: Both ready -> lock room, start 3s COUNTDOWN
-    S-->>P1: Schema + SNAPSHOT (COUNTDOWN)
-    S-->>P2: Schema + SNAPSHOT (COUNTDOWN)
+    P1->>S: WS READY { ready: true }
+    P2->>S: WS READY { ready: true }
+    Note over S: Both ready -> start 3s COUNTDOWN
+    S-->>P1: WS ROOM_STATE + UDP SNAPSHOT (COUNTDOWN)
+    S-->>P2: WS ROOM_STATE + UDP SNAPSHOT (COUNTDOWN)
 
     Note over S: Countdown hits 0 -> phase = PLAYING
-    S-->>P1: EVENT MATCH_STARTED + SNAPSHOT
-    S-->>P2: EVENT MATCH_STARTED + SNAPSHOT
+    S-->>P1: WS EVENT MATCH_STARTED + UDP SNAPSHOT
+    S-->>P2: WS EVENT MATCH_STARTED + UDP SNAPSHOT
 
-    loop 60 Hz Simulation / 30 Hz Snapshots
-        P1->>S: input { seq, move, jump, kick, targetTick, viewTick }
-        P2->>S: input { seq, move, jump, kick, targetTick, viewTick }
-        S-->>P1: snapshot { tick, ackSeq, players (incl. move), ball }
-        S-->>P2: snapshot { tick, ackSeq, players (incl. move), ball }
+    loop 60 Hz Simulation / 30 Hz Snapshots (UDP)
+        P1->>S: UDP INPUT / ACTION { seq, actionId, move, jump, viewTick }
+        P2->>S: UDP INPUT / ACTION { seq, actionId, move, jump, viewTick }
+        S-->>P1: UDP SNAPSHOT { tick, ackSeq, players, ball, simTelemetry }
+        S-->>P2: UDP SNAPSHOT { tick, ackSeq, players, ball, simTelemetry }
     end
 
     Note over S: Ball crosses goal line inside sensor
-    S-->>P1: EVENT GOAL_SCORED + SNAPSHOT (GOAL_PAUSE 2s)
-    S-->>P2: EVENT GOAL_SCORED + SNAPSHOT (GOAL_PAUSE 2s)
+    S-->>P1: WS Reliable EVENT GOAL_SCORED + UDP SNAPSHOT (GOAL_PAUSE 2s)
+    S-->>P2: WS Reliable EVENT GOAL_SCORED + UDP SNAPSHOT (GOAL_PAUSE 2s)
     Note over S: After 2s pause -> reset positions, resume PLAYING
 
     Note over S: Match clock reaches 0 (or disconnect grace expires)
-    S-->>P1: EVENT MATCH_ENDED + Schema/SNAPSHOT (ENDED)
-    S-->>P2: EVENT MATCH_ENDED + Schema/SNAPSHOT (ENDED)
+    S-->>P1: WS Reliable EVENT MATCH_ENDED + UDP SNAPSHOT (ENDED)
+    S-->>P2: WS Reliable EVENT MATCH_ENDED + UDP SNAPSHOT (ENDED)
 ```
 
 ---
 
 ## 3. How the Backend Works Internally
 
-### 3.1 Room Lifecycle & Reconnect Grace (`HeadBallRoom.ts`, `roomRegistry.ts`)
-1. **Creation & Auth:** `HeadBallRoom.onCreate()` allocates a 6-character unambiguous room code in `roomRegistry` (excluding confusing chars like `0/O/1/I`), locks `maxClients = 2`, initializes Rapier 2D WASM, and creates a `MatchEngine`.
-2. **Joining:** `onAuth()` ensures the room is still `WAITING`, not expired (`waitingRoomTtlMs`), under 2 players, and matches `roomCode`. `onJoin()` assigns Slot `0` (Messi Blue, left goal) or Slot `1` (Ronaldo Red, right goal).
-3. **Disconnect vs. Forfeit (`onLeave`):**
+### 3.1 Room Lifecycle & Reconnect Grace (`RoomManager.ts`, `MatchRoom.ts`, `roomRegistry.ts`)
+1. **Creation & Auth:** `MatchRoom` allocates a 6-character unambiguous room code in `roomRegistry` (excluding confusing chars like `0/O/1/I`), enforces a 2-player cap, initializes Rapier 2D WASM, registers both `NativeUdpServer` (`udpToken`) and `WebRtcUdpBridge` handlers, and creates a `MatchEngine`.
+2. **Joining:** `joinPlayer()` ensures the room is `WAITING`, not expired (`waitingRoomTtlMs`), under 2 players, and matches `roomCode`. It assigns Slot `0` (Messi Blue) or Slot `1` (Ronaldo Red) and returns private `reconnectionToken` and `udpToken` credentials.
+3. **Disconnect vs. Forfeit (`handlePlayerDisconnect`):**
    * **Waiting room:** Removes player and resets remaining player's `ready` flag.
-   * **Intentional leave (`consented = true`) during match:** Immediately calls `engine.forfeit()`, broadcasts `MATCH_ENDED` (`reason: 'FORFEIT'`), and ends the match.
-   * **Unexpected drop (`consented = false`):** Pauses the match (`pausedForDisconnect = true`), starts a `15s` grace window (`allowReconnection`), and if the client reconnects using its `reconnectionToken`, resumes seamlessly with an immediate full `snapshot`; otherwise awards `FORFEIT` victory when grace expires.
+   * **Intentional leave (`consented = true`) during match:** Immediately calls `engine.forfeit()`, reliably broadcasts `MATCH_ENDED` (`reason: 'FORFEIT'`), and ends the match.
+   * **Unexpected drop (`consented = false`):** Pauses the match (`pausedForDisconnect = true`), starts a `15s` grace timer, and if the client reconnects using its `reconnectionToken`, rebinds UDP and resumes seamlessly with an immediate full `snapshot`; otherwise awards `FORFEIT` victory when grace expires.
 
-### 3.2 Authoritative Simulation Loop (`HeadBallRoom.ts`, `MatchEngine.ts`)
-1. **Fixed 60 Hz Accumulator with Debt Protection:** `HeadBallRoom.startSimulationLoop()` runs on a high-frequency interval (`~8 ms` at 60 Hz) accumulating `performance.now()` wall time and stepping `engine.stepTick()` in exact `16.67 ms` increments, bounded to `MAX_SIMULATION_STEPS_PER_FRAME = 5` steps per cycle while retaining bounded debt up to `MAX_SIMULATION_DEBT_MS = 500 ms` so transient spikes catch up across 2–3 iterations instead of losing simulation time. Sustained debt >= `SIMULATION_DEBT_WARN_MS` (`85 ms`) increments `overloadCount`, logs warnings, and exports `tickDurationMs`, `loopLatenessMs`, `debtMs`, `stepsPerIteration`, and `droppedTicks` via `simTelemetry`.
+### 3.2 Authoritative Simulation Loop (`MatchRoom.ts`, `MatchEngine.ts`)
+1. **Fixed 60 Hz Accumulator with Debt Protection:** `MatchRoom.startSimulationLoop()` runs on a high-frequency interval (`~8 ms` at 60 Hz) accumulating `performance.now()` wall time and stepping `engine.stepTick()` in exact `16.67 ms` increments, bounded to `MAX_SIMULATION_STEPS_PER_FRAME = 5` steps per cycle while retaining bounded debt up to `MAX_SIMULATION_DEBT_MS = 500 ms` so transient spikes catch up across 2–3 iterations instead of losing simulation time. Sustained debt >= `SIMULATION_DEBT_WARN_MS` (`85 ms`) increments `overloadCount`, logs warnings, and exports `tickDurationMs`, `loopLatenessMs`, `debtMs`, `stepsPerIteration`, and `droppedTicks` via `simTelemetry`.
 2. **Coalesced Continuous Input & Deduplicated Discrete Actions (`MatchEngine.acceptInput`, `MatchEngine.acceptAction`):**
    * Continuous `PLAYER_INPUT` validates via `validatePlayerInput()`, enforces burst-tolerant rate limiting (`MAX_INPUT_RATE_PER_SEC = 240`), rejects duplicate/stale `seq <= lastAckSeq`, and **coalesces superseded movement states** to the newest valid intent without replaying obsolete movements on delayed TCP bursts, expiring held controls after `INPUT_TIMEOUT_MS = 500 ms`.
    * Discrete `PLAYER_ACTION` (`KICK` / `JUMP_PRESS`) validates via `validatePlayerAction()`, deduplicates `actionId` against a bounded `MAX_SEEN_ACTION_IDS = 128` window, enforces `MAX_ACTION_AGE_MS = 260 ms` and active `PLAYING` phase bounds, and cannot be overwritten by trailing movement packets.
@@ -212,7 +211,7 @@ sequenceDiagram
 | Technology | Advantages for Head Ball Arena |
 |---|---|
 | **TypeScript Monorepo (`shared` / `server` / `client`)** | Single source of truth for protocol types, constants, validation, and physics. Eliminates client/server schema drift and catches breaking payload changes at compile time (`strict: true`, `noImplicitAny: true`). |
-| **Colyseus + WebSocketTransport + Schema** | Built-in room lifecycle, seat reservations, automatic `reconnectionToken` handling, and delta-compressed `Schema` sync for low-frequency lobby/match metadata, while raw `broadcast()` carries high-frequency `30 Hz` snapshots without Schema overhead. Disabling `perMessageDeflate` and enabling `TCP_NODELAY` minimizes packet flush latency. |
+| **Native `dgram` UDP + WebRTC Unreliable DataChannel (`werift` + `ws`)** | Eliminates TCP head-of-line blocking for 60 Hz inputs, discrete actions, NTP pings, and 30 Hz snapshots. Browsers communicate over WebRTC unreliable/unordered UDP (`ordered: false, maxRetransmits: 0`) backed by pure-TS `werift` over Node `dgram`, while native Node clients talk directly over `node:dgram` UDP and `/ws` guarantees delivery for room state and goal/match-end events. |
 | **Rapier 2D WebAssembly (`@dimforge/rapier2d-compat`)** | Compiled Rust 2D rigid-body physics with Continuous Collision Detection (`CCD`) so high-speed shots never tunnel through thin crossbars, goal nets, or players. Running the exact same WASM engine on server, offline practice, and client `RollbackPredictor` gives deterministic 1:1 physics parity for GGPO-style rollback. |
 | **Phaser 3 (Procedural Graphics)** | Smooth `requestAnimationFrame` rendering decoupled from 60 Hz physics ticks, crisp 16:9 responsive scaling, fast WebGL/Canvas batching, and zero external image/sprite copyright or asset-loading latency. |
 | **React 19 + Vite** | Fast HMR dev workflow, flexible responsive/mobile UI (QR code generation/camera scanning, touch controls, debug overlay, `localStorage` persistence), isolated from Phaser's 60+ FPS render loop via `RealtimeSink` so UI never throttles gameplay. |

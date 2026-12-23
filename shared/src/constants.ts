@@ -75,6 +75,7 @@ export function makeCollisionGroups(membership: number, filter: number): number 
 // Simulation & synchronization rates
 export const DEFAULT_TICK_RATE_HZ = 60;
 export const DEFAULT_SNAPSHOT_RATE_HZ = 30;
+export const DEFAULT_UDP_PORT = 2568;
 export const MAX_SIMULATION_STEPS_PER_FRAME = 5;
 
 // Match lifecycle timers

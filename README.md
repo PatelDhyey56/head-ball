@@ -1,11 +1,11 @@
 # Head Ball Arena — Real-Time 1v1 Multiplayer
 
-A real-time, server-authoritative 2D 1v1 Head Ball football game built with **TypeScript**, **Phaser 3**, **Colyseus**, and **Rapier 2D**.
+A real-time, server-authoritative 2D 1v1 Head Ball football game built with **TypeScript**, **Phaser 3**, **Native UDP (`node:dgram`) + WebRTC Unreliable DataChannels**, and **Rapier 2D**.
 
 ## Architecture
 
-- **`shared/` (`@headball/shared`)**: Protocol types, physics/arena constants, unambiguous 6-character room code utilities, input validation, and shared deterministic player kinematics (`stepPlayerKinematics`) used by both the authoritative server and client-side prediction.
-- **`server/` (`@headball/server`)**: Express + Colyseus WebSocket server running an isolated Rapier 2D world per match at a fixed **60 Hz** simulation tick with bounded catch-up, **30 Hz** tick-aligned snapshot broadcasting, latched jump/kick edge handling, goal sensor detection, reconnect grace window, and room code lifecycle management.
+- **`shared/` (`@headball/shared`)**: Protocol types (`UdpWirePacket`, `ControlClientMessage`, `ControlServerMessage`), binary UDP datagram codec (`udpCodec.ts`), network profile telemetry (`telemetry.ts`), physics/arena constants, room code utilities, input/action validation, and shared deterministic kinematics + `PhysicsWorld` (Rapier 2D WASM).
+- **`server/` (`@headball/server`)**: Express + WebSocket `/ws` signaling server paired with a **Native `node:dgram` UDP server (`NativeUdpServer`)** and **`werift` WebRTC unreliable UDP bridge (`WebRtcUdpBridge`)**, running isolated 60 Hz `MatchRoom` simulations with **30 Hz** UDP snapshots, bounded debt catch-up, fair kick lag compensation, reconnect grace windows, and `NativeUdpClient` test/loadtest tooling.
 - **`client/` (`@headball/client`)**: Responsive React + Vite UI shell (Home, Lobby with QR Invite, QR Scanner Modal, Horizontal Small-Screen Match Mode, HUD, Multi-Touch Controls, Debug Overlay, Dev Network Impairment Simulator) paired with a Phaser 3 renderer, local input prediction + reconciliation, snapshot interpolation buffer, and Web Audio synthesizer.
 
 ## Prerequisites
@@ -21,8 +21,8 @@ npm run build:shared
 npm run dev
 ```
 
-This starts (using `BACKEND_HOST`, `BACKEND_PORT`, `FRONTEND_HOST`, `FRONTEND_PORT` from root `.env` or your shell environment):
-- **Backend** (Colyseus + HTTP server) on `http://<BACKEND_HOST>:<BACKEND_PORT>` (default `0.0.0.0:2567`)
+This starts (using `BACKEND_HOST`, `BACKEND_PORT`, `UDP_HOST`, `UDP_PORT`, `FRONTEND_HOST`, `FRONTEND_PORT` from root `.env` or your shell environment):
+- **Backend** (HTTP + `/ws` signaling + WebRTC UDP bridge) on `http://<BACKEND_HOST>:<BACKEND_PORT>` (default `0.0.0.0:2567`) and native `dgram` UDP on `<UDP_HOST>:<UDP_PORT>` (default `2568`)
 - **Frontend** (Vite dev server) on `http://<FRONTEND_HOST>:<FRONTEND_PORT>` (default `0.0.0.0:5173`)
 
 You can pass custom IPs and ports directly via `.env` or command line:
@@ -71,16 +71,16 @@ npm run build
 # Typecheck all workspaces
 npm run typecheck
 
-# Run unit + Colyseus multiplayer integration tests
+# Run unit + Native UDP / WebRTC multiplayer integration tests
 npm test
 
-# Run multi-room load test (default: 10 rooms / 20 concurrent clients)
+# Run multi-room load test over native node:dgram UDP (default: 10 rooms / 20 clients)
 npm run loadtest
 ```
 
 ## Production Deployment & Hosting (No `localhost` Required)
 
-Build and run the single production server (serves both Colyseus WebSockets, API routes, and `client/dist` on one port):
+Build and run the single production server (serves HTTP/WS signaling, WebRTC UDP bridge, native `dgram` UDP port, and `client/dist`):
 
 ```bash
 npm run build

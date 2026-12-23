@@ -160,6 +160,75 @@ export interface PongMessage {
   serverTick: number;
 }
 
+export type NetworkTransportMode =
+  | 'WEBRTC_UDP'
+  | 'NATIVE_DGRAM_UDP'
+  | 'WS_FALLBACK'
+  | 'LOCAL_PRACTICE';
+
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+export type UdpWirePacket =
+  | { type: 'HELLO'; sessionToken: string }
+  | { type: 'HELLO_ACK'; sessionId: string; transport: 'NATIVE_DGRAM_UDP' | 'WEBRTC_UDP' }
+  | { type: 'INPUT'; sessionToken?: string; data: PlayerInputMessage }
+  | { type: 'ACTION'; sessionToken?: string; data: PlayerActionMessage }
+  | { type: 'PING'; sessionToken?: string; data: PingMessage }
+  | { type: 'PONG'; data: PongMessage }
+  | { type: 'SNAPSHOT'; data: WorldSnapshot }
+  | { type: 'EVENT'; data: ServerEvent };
+
+export type ControlClientMessage =
+  | { type: 'CREATE_ROOM'; requestId: string; nickname: string; config?: RoomCreateConfig }
+  | { type: 'JOIN_ROOM'; requestId: string; roomCode: string; nickname: string }
+  | { type: 'RECONNECT_ROOM'; requestId: string; reconnectionToken: string }
+  | { type: 'READY'; ready: boolean }
+  | { type: 'REMATCH'; request: boolean }
+  | { type: 'RESYNC' }
+  | { type: 'CONFIG'; snapshotRateHz?: number }
+  | { type: 'LEAVE'; consented?: boolean }
+  | { type: 'RTC_OFFER'; sdp: string; sdpType: 'offer' }
+  | {
+      type: 'RTC_ICE';
+      candidate: string;
+      sdpMid?: string | null;
+      sdpMLineIndex?: number | null;
+    }
+  | { type: 'INPUT'; data: PlayerInputMessage }
+  | { type: 'ACTION'; data: PlayerActionMessage }
+  | { type: 'PING'; data: PingMessage };
+
+export type ControlServerMessage =
+  | {
+      type: 'ROOM_JOINED';
+      requestId: string;
+      roomId: string;
+      sessionId: string;
+      roomCode: string;
+      reconnectionToken: string;
+      udpToken: string;
+      udpPort: number;
+      udpHost?: string;
+      iceServers: IceServerConfig[];
+      state: RoomStateSummary;
+    }
+  | { type: 'ROOM_ERROR'; requestId?: string; code?: string; message: string }
+  | { type: 'ROOM_STATE'; state: RoomStateSummary }
+  | { type: 'RTC_ANSWER'; sdp: string; sdpType: 'answer' }
+  | {
+      type: 'RTC_ICE';
+      candidate: string;
+      sdpMid?: string | null;
+      sdpMLineIndex?: number | null;
+    }
+  | { type: 'EVENT'; data: ServerEvent }
+  | { type: 'SNAPSHOT'; data: WorldSnapshot }
+  | { type: 'PONG'; data: PongMessage };
+
 export const CLIENT_MESSAGES = {
   INPUT: 'input',
   ACTION: 'action',

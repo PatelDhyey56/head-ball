@@ -21,6 +21,7 @@ import {
   type MatchPhase,
   type MoveDirection,
   type NetworkQualityProfile,
+  type NetworkTransportMode,
   type PlayerMeta,
   type PlayerSlot,
   type PongMessage,
@@ -36,6 +37,7 @@ import type { SoundSynthesizer } from './SoundSynthesizer.js';
 export interface DebugMetrics {
   fps: number;
   targetFps: number | null;
+  transportMode: NetworkTransportMode;
   networkProfile: NetworkQualityProfile;
   networkProfileLabel: string;
   tickRateHz: number;
@@ -557,6 +559,7 @@ export class HeadBallScene extends Phaser.Scene {
             ? this.measuredRenderFps
             : Math.round(this.game.loop.actualFps || 60),
         targetFps: this.targetFps,
+        transportMode: this.bridge.transport.getTransportMode(),
         networkProfile: assessment.profile,
         networkProfileLabel: assessment.label,
         tickRateHz: this.tickRateHz,

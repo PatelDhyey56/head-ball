@@ -37,6 +37,7 @@ import {
   type EndReason,
   type KinematicsInput,
   type MatchPhase,
+  type NetworkTransportMode,
   type PlayerActionMessage,
   type PlayerInputMessage,
   type PlayerKinematicsState,
@@ -170,6 +171,10 @@ export class LocalPracticeTransport implements GameTransport {
   }
 
   clearStoredSession(): void {}
+
+  getTransportMode(): NetworkTransportMode {
+    return 'LOCAL_PRACTICE';
+  }
 
   async createRoom(_nickname: string, _config?: RoomCreateConfig): Promise<RoomSessionInfo> {
     throw new Error('Use startPractice for local bot matches.');

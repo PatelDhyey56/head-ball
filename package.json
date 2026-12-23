@@ -2,7 +2,7 @@
   "name": "head-ball-multiplayer",
   "version": "1.0.0",
   "private": true,
-  "description": "Real-time authoritative 1v1 multiplayer Head Ball game with TypeScript, Phaser 3, Colyseus, and Rapier 2D",
+  "description": "Real-time authoritative 1v1 multiplayer Head Ball game with TypeScript, Phaser 3, Native UDP + WebRTC, and Rapier 2D",
   "workspaces": [
     "shared",
     "server",
