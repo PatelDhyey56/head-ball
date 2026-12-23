@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   SNAPSHOT_INTERPOLATION_DELAY_MS,
+  ensureRapierInitialized,
   type PlayerSlot,
   type RoomCreateConfig,
   type RoomStateSummary,
@@ -62,6 +63,11 @@ export function App() {
   sessionIdRef.current = sessionId;
   const realtimeSinkRef = useRef<RealtimeSink | null>(null);
   const lastHudSigRef = useRef<string>('');
+
+  // Pre-warm shared Rapier 2D WASM physics for zero-delay client rollback & practice mode
+  useEffect(() => {
+    void ensureRapierInitialized();
+  }, []);
 
   useEffect(() => {
     const handlers: TransportHandlers = {

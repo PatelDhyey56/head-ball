@@ -25,6 +25,7 @@ export interface PlayerSnapshot {
   vy: number;
   grounded: boolean;
   facing: -1 | 1;
+  move?: MoveDirection;
   kickCooldownMs: number;
   kickAnimMs: number;
   ackSeq: number;

@@ -21,6 +21,20 @@ export class SoundSynthesizer {
     this.handledEventIds.clear();
   }
 
+  markEventHandled(eventId: number): boolean {
+    if (this.handledEventIds.has(eventId)) {
+      return false;
+    }
+    this.handledEventIds.add(eventId);
+    if (this.handledEventIds.size > 500) {
+      const oldest = this.handledEventIds.values().next().value;
+      if (oldest !== undefined) {
+        this.handledEventIds.delete(oldest);
+      }
+    }
+    return true;
+  }
+
   private getContext(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -35,15 +49,8 @@ export class SoundSynthesizer {
   }
 
   handleServerEvent(event: ServerEvent): boolean {
-    if (this.handledEventIds.has(event.id)) {
+    if (!this.markEventHandled(event.id)) {
       return false;
-    }
-    this.handledEventIds.add(event.id);
-    if (this.handledEventIds.size > 500) {
-      const oldest = this.handledEventIds.values().next().value;
-      if (oldest !== undefined) {
-        this.handledEventIds.delete(oldest);
-      }
     }
 
     switch (event.type) {

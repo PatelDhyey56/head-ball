@@ -1,4 +1,5 @@
 export * from './constants.js';
+export * from './PhysicsWorld.js';
 export * from './protocol.js';
 export * from './roomCode.js';
 export * from './simulation.js';

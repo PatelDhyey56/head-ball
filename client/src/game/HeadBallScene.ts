@@ -16,6 +16,7 @@ import {
   RIGHT_ARENA_WALL_X,
   WORLD_HEIGHT,
   WORLD_WIDTH,
+  ensureRapierInitialized,
   type MatchPhase,
   type MoveDirection,
   type PlayerMeta,
@@ -26,7 +27,7 @@ import {
 } from '@headball/shared';
 import type { GameTransport } from '../network/TransportAdapter.js';
 import { ClockSync } from './ClockSync.js';
-import { InputPredictor } from './InputPredictor.js';
+import { RollbackPredictor } from './RollbackPredictor.js';
 import { SnapshotBuffer, getRemoteSlot } from './SnapshotBuffer.js';
 import type { SoundSynthesizer } from './SoundSynthesizer.js';
 
@@ -125,9 +126,12 @@ const LOGICAL_HEIGHT = WORLD_HEIGHT * PIXELS_PER_METER; // 720
 export class HeadBallScene extends Phaser.Scene {
   private bridge?: SceneBridge;
   private pendingMeta: { slot: PlayerSlot; playersMeta: PlayerMeta[] } | null = null;
-  private predictor = new InputPredictor(0);
+  private predictor = new RollbackPredictor(0);
   private snapshotBuffer = new SnapshotBuffer();
   private clockSync = new ClockSync();
+  private lastLocalKickPerfMs = -1000;
+  private lastLocalJumpPerfMs = -1000;
+  private lastRenderAlpha = 1;
 
   private localSlot: PlayerSlot = 0;
   private tickRateHz = DEFAULT_TICK_RATE_HZ;
@@ -211,6 +215,13 @@ export class HeadBallScene extends Phaser.Scene {
     this.snapshotBuffer.reset();
     this.clockSync.reset();
     this.pendingEvents = [];
+    this.lastLocalKickPerfMs = -1000;
+    this.lastLocalJumpPerfMs = -1000;
+    void ensureRapierInitialized().then(() => {
+      if (this.scene && this.scene.key) {
+        this.predictor.initPhysics();
+      }
+    });
   }
 
   setTickRateHz(hz: number): void {
@@ -302,12 +313,13 @@ export class HeadBallScene extends Phaser.Scene {
     const canControl = this.currentPhase === 'PLAYING' && !this.pausedForDisconnect;
     const remoteSlot = getRemoteSlot(this.localSlot);
     const baseTargetTick = this.clockSync.estimateArrivalTick(nowPerf);
-    const viewTick = this.snapshotBuffer.getRenderTick(nowPerf);
 
-    // Fixed-step simulation input & local prediction loop (supports down to ~10-15 FPS without slowing down)
+    // Fixed-step simulation input & full-world rollback prediction loop
     this.inputAccumulatorMs += clampedDelta;
     let steps = 0;
-    while (this.inputAccumulatorMs + 0.5 >= this.fixedStepMs && steps < 8) {
+    let triggeredLocalKick = false;
+    let triggeredLocalJump = false;
+    while (this.inputAccumulatorMs >= this.fixedStepMs && steps < 8) {
       this.inputAccumulatorMs -= this.fixedStepMs;
       const targetTick = baseTargetTick !== undefined ? baseTargetTick + steps : undefined;
       steps += 1;
@@ -321,83 +333,115 @@ export class HeadBallScene extends Phaser.Scene {
       this.latchedKickTap = false;
 
       if (canControl && this.bridge) {
-        const msg = this.predictor.stepLocalInput(
+        const stepOut = this.predictor.stepLocalInput(
           { move, jump, kick },
           nowPerf,
           true,
-          targetTick,
-          viewTick
+          targetTick
         );
-        if (msg) {
-          this.bridge.transport.sendInput(msg);
+        if (stepOut.message) {
+          this.bridge.transport.sendInput(stepOut.message);
         }
+        if (stepOut.localKicked) triggeredLocalKick = true;
+        if (stepOut.localJumped) triggeredLocalJump = true;
       }
     }
 
-    this.predictor.decayVisualError(dtSeconds);
+    this.predictor.decayVisualErrors(dtSeconds);
 
-    // Sample interpolated world state at display refresh rate
-    const sampled = this.snapshotBuffer.sample(nowPerf);
+    const renderAlpha = Math.max(0, Math.min(1, this.inputAccumulatorMs / this.fixedStepMs));
+    this.lastRenderAlpha = renderAlpha;
+    const useRollbackWorld = canControl && this.lastSnapshot !== null;
+    const rollbackState = useRollbackWorld ? this.predictor.getRenderState(renderAlpha) : null;
+    const sampled = useRollbackWorld ? null : this.snapshotBuffer.sample(nowPerf, dtSeconds);
 
     // Update ball first so player eye tracking points directly at the rendered ball
-    const ball = sampled.ball;
+    const ball = rollbackState ? rollbackState.ball : sampled!.ball;
     const bx = ball.x * PIXELS_PER_METER;
     const by = ball.y * PIXELS_PER_METER;
     this.ballContainer.setPosition(bx, by);
     this.ballContainer.setRotation(ball.angle);
 
-    // Dispatch buffered gameplay events once interpolated visuals reach their tick
-    this.flushPendingEvents(sampled.renderTick, nowPerf);
-
-    // Update local player visual from predictor (when playing) or snapshot (when waiting/countdown/paused)
-    const localSnap = sampled.players[this.localSlot];
-    if (this.currentPhase === 'PLAYING' && !this.pausedForDisconnect) {
-      const predicted = this.predictor.getRenderState();
-      this.checkDustTrigger(this.localSlot, predicted.x, predicted.grounded);
-      this.applyPlayerVisual(
-        this.localSlot,
-        predicted.x,
-        predicted.y,
-        predicted.vx,
-        predicted.grounded,
-        predicted.facing,
-        predicted.kickAnimMs,
-        bx,
-        by,
-        dtSeconds
-      );
-    } else if (localSnap) {
-      this.checkDustTrigger(this.localSlot, localSnap.x, localSnap.grounded);
-      this.applyPlayerVisual(
-        this.localSlot,
-        localSnap.x,
-        localSnap.y,
-        localSnap.vx,
-        localSnap.grounded,
-        localSnap.facing,
-        localSnap.kickAnimMs,
-        bx,
-        by,
-        dtSeconds
-      );
+    if (triggeredLocalKick && this.bridge) {
+      this.lastLocalKickPerfMs = nowPerf;
+      this.bridge.sound.playKick();
+      this.triggerKickFlash(bx, by);
+    }
+    if (triggeredLocalJump && this.bridge) {
+      this.lastLocalJumpPerfMs = nowPerf;
+      this.bridge.sound.playJump();
     }
 
-    // Update remote player visual from interpolated snapshot buffer
-    const remoteSnap = sampled.players[remoteSlot];
-    if (remoteSnap) {
-      this.checkDustTrigger(remoteSlot, remoteSnap.x, remoteSnap.grounded);
+    // Dispatch buffered gameplay events once interpolated visuals reach their tick
+    if (sampled) {
+      this.flushPendingEvents(sampled.renderTick, nowPerf);
+    }
+
+    // Update local & remote player visuals
+    if (rollbackState) {
+      const localState = rollbackState.local;
+      this.checkDustTrigger(this.localSlot, localState.x, localState.grounded);
       this.applyPlayerVisual(
-        remoteSlot,
-        remoteSnap.x,
-        remoteSnap.y,
-        remoteSnap.vx,
-        remoteSnap.grounded,
-        remoteSnap.facing,
-        remoteSnap.kickAnimMs,
+        this.localSlot,
+        localState.x,
+        localState.y,
+        localState.vx,
+        localState.grounded,
+        localState.facing,
+        localState.kickAnimMs,
         bx,
         by,
         dtSeconds
       );
+
+      const remoteState = rollbackState.remote;
+      this.checkDustTrigger(remoteSlot, remoteState.x, remoteState.grounded);
+      this.applyPlayerVisual(
+        remoteSlot,
+        remoteState.x,
+        remoteState.y,
+        remoteState.vx,
+        remoteState.grounded,
+        remoteState.facing,
+        remoteState.kickAnimMs,
+        bx,
+        by,
+        dtSeconds
+      );
+    } else if (sampled) {
+      const localSnap = sampled.players[this.localSlot];
+      if (localSnap) {
+        this.checkDustTrigger(this.localSlot, localSnap.x, localSnap.grounded);
+        this.applyPlayerVisual(
+          this.localSlot,
+          localSnap.x,
+          localSnap.y,
+          localSnap.vx,
+          localSnap.grounded,
+          localSnap.facing,
+          localSnap.kickAnimMs,
+          bx,
+          by,
+          dtSeconds
+        );
+      }
+
+      const remoteSnap = sampled.players[remoteSlot];
+      if (remoteSnap) {
+        this.checkDustTrigger(remoteSlot, remoteSnap.x, remoteSnap.grounded);
+        this.applyPlayerVisual(
+          remoteSlot,
+          remoteSnap.x,
+          remoteSnap.y,
+          remoteSnap.vx,
+          remoteSnap.grounded,
+          remoteSnap.facing,
+          remoteSnap.kickAnimMs,
+          bx,
+          by,
+          dtSeconds
+        );
+      }
     }
 
     // Fast-shot motion trail & turf dust FX (shed automatically on low FPS < 25)
@@ -466,7 +510,7 @@ export class HeadBallScene extends Phaser.Scene {
     this.currentPhase = snapshot.phase;
     this.pausedForDisconnect = snapshot.pausedForDisconnect;
     this.clockSync.onSnapshotTick(snapshot.tick, nowPerf);
-    this.snapshotBuffer.setNetworkStats(this.currentRttMs, this.clockSync.getJitterMs());
+    this.snapshotBuffer.setNetworkStats(this.clockSync.getRttMs(), this.clockSync.getJitterMs());
 
     const phaseReset =
       (prevPhase !== 'PLAYING' && snapshot.phase === 'PLAYING') ||
@@ -491,21 +535,37 @@ export class HeadBallScene extends Phaser.Scene {
     const localPlayerSnap = snapshot.players[this.localSlot];
     if (localPlayerSnap) {
       if (snapshot.phase !== 'PLAYING' || phaseReset) {
-        this.predictor.reset(this.localSlot, localPlayerSnap);
+        this.predictor.reset(this.localSlot, snapshot);
       } else {
-        this.predictor.reconcile(localPlayerSnap, false);
+        this.predictor.reconcile(snapshot, false, this.lastRenderAlpha);
       }
     }
   }
 
   onServerEvent(event: ServerEvent): void {
     if (!this.bridge) return;
-    if (event.type === 'MATCH_STARTED' || event.type === 'MATCH_ENDED') {
+    const nowPerf = performance.now();
+
+    // Avoid double-playing local kick/jump audio or flash already triggered by client prediction
+    if (event.type === 'BALL_KICKED' && event.slot === this.localSlot && nowPerf - this.lastLocalKickPerfMs < 450) {
+      this.bridge.sound.markEventHandled(event.id);
+      return;
+    }
+    if (event.type === 'PLAYER_JUMPED' && event.slot === this.localSlot && nowPerf - this.lastLocalJumpPerfMs < 450) {
+      this.bridge.sound.markEventHandled(event.id);
+      return;
+    }
+
+    if (
+      event.type === 'MATCH_STARTED' ||
+      event.type === 'MATCH_ENDED' ||
+      event.type === 'GOAL_SCORED' ||
+      (this.currentPhase === 'PLAYING' && !this.pausedForDisconnect)
+    ) {
       this.dispatchServerEvent(event);
       return;
     }
 
-    const nowPerf = performance.now();
     const renderTick = this.snapshotBuffer.getRenderTick(nowPerf);
     if (renderTick === undefined || renderTick >= event.tick) {
       this.dispatchServerEvent(event);
@@ -516,6 +576,20 @@ export class HeadBallScene extends Phaser.Scene {
         if (oldest) this.dispatchServerEvent(oldest.event);
       }
     }
+  }
+
+  private triggerKickFlash(bx: number, by: number): void {
+    if (!this.kickFlashCircle) return;
+    this.kickFlashCircle.setPosition(bx, by);
+    this.kickFlashCircle.setAlpha(0.75);
+    this.kickFlashCircle.setScale(0.7);
+    this.tweens.add({
+      targets: this.kickFlashCircle,
+      scale: 1.8,
+      alpha: 0,
+      duration: 180,
+      ease: 'Cubic.easeOut',
+    });
   }
 
   private flushPendingEvents(renderTick: number, nowPerf: number): void {
@@ -541,18 +615,7 @@ export class HeadBallScene extends Phaser.Scene {
     if (!isNew || !this.ballContainer || !this.kickFlashCircle) return;
 
     if (event.type === 'BALL_KICKED') {
-      const bx = this.ballContainer.x;
-      const by = this.ballContainer.y;
-      this.kickFlashCircle.setPosition(bx, by);
-      this.kickFlashCircle.setAlpha(0.75);
-      this.kickFlashCircle.setScale(0.7);
-      this.tweens.add({
-        targets: this.kickFlashCircle,
-        scale: 1.8,
-        alpha: 0,
-        duration: 180,
-        ease: 'Cubic.easeOut',
-      });
+      this.triggerKickFlash(this.ballContainer.x, this.ballContainer.y);
     } else if (event.type === 'GOAL_SCORED') {
       const nowPerf = performance.now();
       this.celebrationSlot = event.scoringSlot;
@@ -579,7 +642,7 @@ export class HeadBallScene extends Phaser.Scene {
 
   onPong(pong: PongMessage): void {
     this.currentRttMs = this.clockSync.onPong(pong, performance.now());
-    this.snapshotBuffer.setNetworkStats(this.currentRttMs, this.clockSync.getJitterMs());
+    this.snapshotBuffer.setNetworkStats(this.clockSync.getRttMs(), this.clockSync.getJitterMs());
   }
 
   onRttSample(rttMs: number): void {
@@ -621,13 +684,13 @@ export class HeadBallScene extends Phaser.Scene {
     this.latchedKickTap = false;
     this.touchState = { left: false, right: false, jump: false, kick: false };
     if (this.currentPhase === 'PLAYING' && this.bridge) {
-      const msg = this.predictor.stepLocalInput(
+      const stepOut = this.predictor.stepLocalInput(
         { move: 0, jump: false, kick: false },
         performance.now(),
         true
       );
-      if (msg) {
-        this.bridge.transport.sendInput(msg);
+      if (stepOut.message) {
+        this.bridge.transport.sendInput(stepOut.message);
       }
     }
   }
@@ -776,6 +839,7 @@ export class HeadBallScene extends Phaser.Scene {
       window.removeEventListener('keyup', this.boundKeyUp);
       window.removeEventListener('blur', this.boundBlur);
       document.removeEventListener('visibilitychange', this.boundVisibilityChange);
+      this.predictor.destroy();
     });
   }
 

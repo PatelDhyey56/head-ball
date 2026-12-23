@@ -173,7 +173,7 @@ export class InputPredictor {
   }
 
   decayVisualError(dtSeconds: number): void {
-    const factor = Math.exp(-18 * dtSeconds);
+    const factor = Math.exp(-13 * dtSeconds);
     this.visualOffsetX *= factor;
     this.visualOffsetY *= factor;
     if (Math.abs(this.visualOffsetX) < 0.002) this.visualOffsetX = 0;

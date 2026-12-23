@@ -10,23 +10,23 @@ The repository uses **npm workspaces** (`package.json`) with three strictly deco
 
 | Package | Path | Responsibility |
 |---|---|---|
-| `@headball/shared` | `shared/` | Single source of truth for arena geometry, physics constants, network protocol contracts, room code validation, input validation, and pure player kinematics (`stepPlayerKinematics`, `computeKickImpulse`). Zero Node-only or browser-only dependencies. |
+| `@headball/shared` | `shared/` | Single source of truth for arena geometry, physics constants, network protocol contracts, room code validation, input validation, pure player kinematics (`stepPlayerKinematics`, `computeKickImpulse`), and the deterministic Rapier 2D `PhysicsWorld` shared across server, practice mode, and client rollback. |
 | `@headball/server` | `server/` | Authoritative game server: HTTP room code lookup, Colyseus WebSocket room lifecycle, fixed-timestep simulation loop, isolated Rapier 2D physics world per match, goal detection, and disconnect/reconnect grace handling. |
-| `@headball/client` | `client/` | Responsive browser client: React UI shell (Home, Lobby QR Invite, QR Scanner Modal, HUD, Multi-Touch Controls, Debug Overlay), zero-rerender `RealtimeSink` bridge, transport adapter boundary, Phaser 3 renderer, local input prediction + reconciliation, adaptive snapshot interpolation buffer, and Web Audio synthesizer. |
+| `@headball/client` | `client/` | Responsive browser client: React UI shell (Home, Lobby QR Invite, QR Scanner Modal, HUD, Multi-Touch Controls, Debug Overlay), zero-rerender `RealtimeSink` bridge, transport adapter boundary, Phaser 3 renderer, GGPO-style full-world rollback & ball prediction (`RollbackPredictor`), adaptive snapshot interpolation buffer (`SnapshotBuffer`), and Web Audio synthesizer. |
 
 ```mermaid
 flowchart LR
     subgraph Client["Browser Client (React + Phaser 3)"]
         UI["React UI (Home / Lobby / HUD)"]
         Scene["Phaser 3 HeadBallScene"]
-        Pred["InputPredictor (60 Hz)"]
-        Buf["SnapshotBuffer (Interp)"]
+        Pred["RollbackPredictor (60 Hz Rapier)"]
+        Buf["SnapshotBuffer (Non-PLAYING / Fallback)"]
         Adapter["ColyseusTransportAdapter"]
     end
 
     subgraph Shared["@headball/shared"]
         Const["constants.ts & protocol.ts"]
-        Kin["simulation.ts (Shared Kinematics)"]
+        Kin["simulation.ts & PhysicsWorld.ts (Rapier 2D)"]
     end
 
     subgraph Server["Node.js Authoritative Server"]
@@ -70,8 +70,8 @@ flowchart LR
 - **Security boundary:** Reconnect credentials (`room.reconnectionToken`) are managed natively by Colyseus per individual client and stored only in that browser tab's `sessionStorage`. They are never placed into `HeadBallSchema` or broadcast to the other player.
 - **High-frequency snapshots (`SNAPSHOT`) & discrete events (`EVENT`)** bypass Schema diffing and are sent via `room.broadcast()` at a tick-aligned `30 Hz` cadence (`DEFAULT_SNAPSHOT_RATE_HZ = 30`).
 
-### 2.4 Rapier 2D WebAssembly (`server/src/simulation/PhysicsWorld.ts`)
-- **Rapier 2D** (`@dimforge/rapier2d-compat`) runs an isolated `RAPIER.World` instance inside server memory for every active match (and frees it in `onDispose()`).
+### 2.4 Rapier 2D WebAssembly (`shared/src/PhysicsWorld.ts`)
+- **Rapier 2D** (`@dimforge/rapier2d-compat`) runs an isolated `RAPIER.World` instance per match on the server, in offline Practice Mode (`LocalPracticeTransport`), and inside client-side `RollbackPredictor` (freed cleanly on dispose/shutdown) so all three share **identical deterministic 2D physics**.
 - **Metric coordinate system (Y-down):** `16.0m × 9.0m` arena mapped at `PIXELS_PER_METER = 80` to a `1280 × 720` Phaser canvas. Using meters keeps Rapier's solver, restitution, damping, and CCD tolerances well-conditioned.
 - **Colliders & Rigid Bodies:**
   - **Ball:** Dynamic rigid body with Continuous Collision Detection (`setCcdEnabled(true)`), `restitution = 0.8`, `linearDamping = 0.14`, `angularDamping = 0.32`, and a hard velocity cap (`BALL_MAX_SPEED = 24.0 m/s`).
@@ -117,38 +117,38 @@ Inside `HeadBallRoom.ts`, the server runs a monotonic-clock loop (`performance.n
 
 ---
 
-## 4. Client Prediction, Reconciliation & Interpolation
+## 4. Client Rollback Prediction, Reconciliation & Interpolation
 
 ```mermaid
 sequenceDiagram
-    participant C as Client (HeadBallScene + InputPredictor)
+    participant C as Client (HeadBallScene + RollbackPredictor)
     participant S as Server (HeadBallRoom + Rapier 2D)
 
     Note over C: Every 16.67ms (60 Hz)
-    C->>C: stepLocalInput(seq=N) -> immediate local move
-    C->>S: INPUT { seq: N, move, jump, kick }
+    C->>C: stepLocalInput(seq=N) -> immediate local + ball + opponent step
+    C->>S: INPUT { seq: N, move, jump, kick, targetTick, viewTick }
 
     Note over S: Authoritative 60 Hz tick + Rapier step
-    S-->>C: SNAPSHOT { tick, ackSeq: N, players, ball, phase }
+    S-->>C: SNAPSHOT { tick, ackSeq: N, players (incl. move), ball, phase }
 
-    Note over C: On Snapshot Arrival
-    C->>C: Local player: drop inputs <= ackSeq, replay > ackSeq
-    C->>C: Smooth residual visualOffset over frames
-    C->>C: Remote player & ball: push into SnapshotBuffer
-    C->>C: Render at display FPS (interpolated at now - 45ms)
+    Note over C: On Snapshot Arrival (PLAYING)
+    C->>C: Restore PhysicsWorld to snapshot.tick, drop acked <= ackSeq
+    C->>C: Fast-forward unacked inputs > ackSeq (bounded <= 32 ticks)
+    C->>C: Smooth residual visualOffsets for local, remote, and ball over frames
+    C->>C: Non-PLAYING / Pause -> render via SnapshotBuffer
 ```
 
 - **Clock Estimation & Low-FPS Resilience (`ClockSync.ts`, `HeadBallScene.ts`):**
-  - `ClockSync` blends `PongMessage` (`serverTick + RTT/2`, polled every `500 ms` with faster step adaptation on sudden RTT jumps) and incoming `WorldSnapshot.tick` samples to stamp every `PlayerInputMessage` with an arrival-compensated `targetTick` (`estimateArrivalTick`) and the currently rendered `viewTick`, advancing monotonically independent of client FPS.
+  - `ClockSync` blends `PongMessage` (`serverTick + RTT/2`, polled every `500 ms` with faster step adaptation on sudden RTT jumps) and incoming `WorldSnapshot.tick` samples to stamp every `PlayerInputMessage` with an arrival-compensated `targetTick` (`estimateArrivalTick`) and the currently predicted `viewTick`, advancing monotonically independent of client FPS.
   - Fixed-step simulation catch-up supports up to `8` steps per render frame (`clampedDelta <= 120 ms`) so `15 FPS` clients maintain `1.0x` real-time speed while automatically shedding decorative trail/dust effects below `25 FPS`.
-- **Local Player Prediction (`InputPredictor.ts`):**
-  - Runs the exact same `stepPlayerKinematics()` function from `@headball/shared` (including matching Rapier's grounded contact tolerance) locally at 60 Hz so your character responds instantaneously to keypresses.
-  - Keeps a bounded history (`MAX_INPUT_HISTORY = 120`) of transmitted unacknowledged inputs and preserves pending inputs across transient lag spikes (only resetting on genuine phase/kickoff/reconnect transitions).
-  - When a snapshot arrives with `ackSeq`, inputs `<= ackSeq` are discarded, state is reset to the server's authoritative player state, and remaining inputs `> ackSeq` are replayed. Sub-`1.5 cm` errors (`RECONCILIATION_DEADZONE = 0.015 m`) are filtered out to prevent high-ping micro-jitter, moderate discrepancies are smoothly damped visually, and large errors (`> RECONCILIATION_SNAP_THRESHOLD`) or goal/respawn resets snap cleanly.
-- **Remote Player & Ball Interpolation + Event Sync (`SnapshotBuffer.ts`, `HeadBallScene.ts`):**
-  - Rejects out-of-order snapshots (`tick < lastAcceptedTick`), paces playout timestamps from deterministic simulation tick deltas (eliminating server timer jitter), and clears buffers cleanly on goals, respawns, and reconnects.
-  - Samples the ball and opponent using an adaptive RTT- & jitter-aware buffer (`45–200 ms`, staying tight at `~45 ms` on `20–30 ms` RTT and adding a modest safety margin above `80 ms` RTT or when arrival jitter rises), linearly interpolating positions/velocities (and shortest-arc angle for ball spin) between two bracketing snapshots, with physics-aware bounded extrapolation (gravity, turf/wall/goal bounce, and player-circle deflection within `MAX_EXTRAPOLATION_MS = 100 ms`) if a packet is briefly delayed.
-  - Queues discrete gameplay events (`BALL_KICKED`, `PLAYER_JUMPED`, `GOAL_SCORED`) until `SnapshotBuffer`'s interpolated `renderTick` reaches `event.tick` (with a `220 ms` safety ceiling) so kick flashes, sounds, and goal banners stay visually synchronized at high ping.
+- **Full-World Rollback & Client Ball Prediction (`RollbackPredictor.ts`):**
+  - Runs the exact same `PhysicsWorld` (Rapier 2D WASM) from `@headball/shared` locally at 60 Hz during `PLAYING` so movement, jumping, kicking, player-vs-player collisions, and ball launches all respond at frame 0 with zero time-skew between your character and the ball.
+  - Keeps a bounded history (`MAX_INPUT_HISTORY = 120`) of unacknowledged inputs and preserves pending inputs across transient lag spikes (only resetting on genuine phase/kickoff/reconnect transitions).
+  - On every incoming `WorldSnapshot`, restores both players (including opponent `move`) and the ball to `snapshot.tick`, discards inputs `<= ackSeq`, and fast-forwards up to `MAX_ROLLBACK_REPLAY_TICKS = 32` unacknowledged ticks. Sub-`1.5 cm` errors (`RECONCILIATION_DEADZONE = 0.015 m`) are filtered out, moderate corrections on local player, remote player, and ball are exponentially damped visually (`visualOffsets`), and large resets snap cleanly.
+  - Triggers local kick/jump audio & flash immediately on predicted local actions and suppresses duplicate server confirmations via `SoundSynthesizer.markEventHandled()`.
+- **Non-PLAYING Interpolation & Fallback (`SnapshotBuffer.ts`, `HeadBallScene.ts`):**
+  - During `WAITING`, `COUNTDOWN`, `GOAL_PAUSE`, `ENDED`, or `pausedForDisconnect` (or before WASM finishes initializing), `SnapshotBuffer` samples the world using an adaptive RTT-, snapshot-interval-, and jitter-aware buffer (`45–220 ms`), re-spacing playout timestamps cleanly after stalls and using physics-aware bounded extrapolation (`MAX_EXTRAPOLATION_MS = 150 ms`) with exponential visual error damping.
+  - Queues discrete gameplay events (`BALL_KICKED`, `PLAYER_JUMPED`, `GOAL_SCORED`) until `SnapshotBuffer`'s interpolated `renderTick` reaches `event.tick` when using the non-rollback path.
 - **Transport Adapter & Endpoint Resolution (`ColyseusAdapter.ts`, `NetworkImpairment.ts`, `vite.config.ts`):**
   - All UI and game code talk only to the `GameTransport` interface (`TransportAdapter.ts`), keeping Colyseus swappable.
   - `vite.config.ts` loads the root `.env` (and shell overrides) for `BACKEND_HOST` / `BACKEND_PUBLIC_HOST`, `BACKEND_PORT` (or `PORT`), `FRONTEND_HOST`, `FRONTEND_PORT` (or `VITE_PORT`), and `FRONTEND_PREVIEW_PORT` (or `VITE_PREVIEW_PORT`), configures `/api` and `/health` proxies, and exposes the resolved host/ports via `import.meta.env`.
@@ -163,8 +163,8 @@ sequenceDiagram
 |---|---|---|---|
 | `TICK_RATE_HZ` | `.env` / `shared/src/constants.ts` | `60` | Server physics simulation frequency (Hz) |
 | `SNAPSHOT_RATE_HZ` | `.env` / `shared/src/constants.ts` | `30` | Tick-aligned world state broadcast frequency (Hz) |
-| `SNAPSHOT_INTERPOLATION_DELAY_MS` | `shared/src/constants.ts` | `45` ms | Base client render buffer (scales adaptively up to `200 ms` under high RTT/jitter) |
-| `MAX_EXTRAPOLATION_MS` | `shared/src/constants.ts` | `100` ms | Upper bound on physics-aware forward prediction when a snapshot is late |
+| `SNAPSHOT_INTERPOLATION_DELAY_MS` | `shared/src/constants.ts` | `45` ms | Base client render buffer (scales adaptively up to `220 ms` under high RTT/jitter) |
+| `MAX_EXTRAPOLATION_MS` | `shared/src/constants.ts` | `150` ms | Upper bound on physics-aware forward prediction when a snapshot is late |
 | `MAX_KICK_REWIND_MS` | `shared/src/constants.ts` | `180` ms | Bounded server kick lag-compensation window via `viewTick` |
 | `MATCH_DURATION_MS` | `.env` / `shared/src/constants.ts` | `90000` ms | Regulation match time |
 | `RECONNECT_GRACE_SECONDS` | `.env` / `shared/src/constants.ts` | `15` s | Grace window before an unexpected disconnect forfeits |

@@ -28,7 +28,9 @@ import {
   PLAYER_SPAWN_Y,
   RIGHT_ARENA_WALL_X,
   GRAVITY,
+  PhysicsWorld,
   computeKickImpulse,
+  isRapierInitialized,
   sanitizeNickname,
   stepPlayerKinematics,
   type BallSnapshot,
@@ -87,6 +89,7 @@ function makeInitialPlayer(slot: PlayerSlot): PlayerKinematicsState {
  */
 export class LocalPracticeTransport implements GameTransport {
   private handlers: TransportHandlers = {};
+  private rafId: number | null = null;
   private timerId: number | null = null;
   private impairment: NetworkImpairmentConfig = {
     enabled: false,
@@ -132,6 +135,8 @@ export class LocalPracticeTransport implements GameTransport {
   };
 
   private localAckSeq = 0;
+  private lastQueuedSeq = 0;
+  private pendingLocalInputs: PlayerInputMessage[] = [];
   private localInput: KinematicsInput = { move: 0, jump: false, kick: false };
   private latchedLocalJump = false;
   private latchedLocalKick = false;
@@ -144,6 +149,7 @@ export class LocalPracticeTransport implements GameTransport {
 
   private lastLoopPerfMs = 0;
   private accumulatorMs = 0;
+  private physics: PhysicsWorld | null = null;
 
   setHandlers(handlers: TransportHandlers): void {
     this.handlers = handlers;
@@ -179,7 +185,10 @@ export class LocalPracticeTransport implements GameTransport {
     this.stopLoop();
 
     this.tickRateHz = options.tickRateHz ?? DEFAULT_TICK_RATE_HZ;
-    this.snapshotRateHz = Math.min(this.tickRateHz, options.snapshotRateHz ?? DEFAULT_SNAPSHOT_RATE_HZ);
+    this.snapshotRateHz = Math.min(
+      this.tickRateHz,
+      options.snapshotRateHz ?? this.tickRateHz
+    );
     this.matchDurationMs = options.matchDurationMs ?? DEFAULT_MATCH_DURATION_MS;
     this.tickDtMs = 1000 / this.tickRateHz;
     this.ticksPerSnapshot = Math.max(1, Math.round(this.tickRateHz / this.snapshotRateHz));
@@ -192,6 +201,12 @@ export class LocalPracticeTransport implements GameTransport {
     const botLabel = `Bot (${options.difficulty[0].toUpperCase()}${options.difficulty.slice(1)})`;
     this.nicknames =
       this.playerSlot === 0 ? [cleanName, botLabel] : [botLabel, cleanName];
+
+    if (this.physics) {
+      this.physics.setTickRateHz(this.tickRateHz);
+    } else if (isRapierInitialized()) {
+      this.physics = new PhysicsWorld(this.tickRateHz);
+    }
 
     this.resetMatchState();
     this.emitRoomState();
@@ -206,15 +221,12 @@ export class LocalPracticeTransport implements GameTransport {
   }
 
   sendInput(input: PlayerInputMessage): void {
-    if (input.seq <= this.localAckSeq) return;
-    this.localAckSeq = input.seq;
-    this.localInput = {
-      move: input.move,
-      jump: input.jump,
-      kick: input.kick,
-    };
-    if (input.jump) this.latchedLocalJump = true;
-    if (input.kick) this.latchedLocalKick = true;
+    if (input.seq <= this.lastQueuedSeq) return;
+    this.lastQueuedSeq = input.seq;
+    this.pendingLocalInputs.push(input);
+    if (this.pendingLocalInputs.length > 60) {
+      this.pendingLocalInputs.shift();
+    }
   }
 
   sendReady(): void {}
@@ -262,6 +274,9 @@ export class LocalPracticeTransport implements GameTransport {
     this.winnerSlot = -1;
     this.endReason = 'NONE';
     this.goalAwardedThisRound = false;
+    this.localAckSeq = 0;
+    this.lastQueuedSeq = 0;
+    this.pendingLocalInputs = [];
     this.localInput = { move: 0, jump: false, kick: false };
     this.latchedLocalJump = false;
     this.latchedLocalKick = false;
@@ -284,13 +299,14 @@ export class LocalPracticeTransport implements GameTransport {
       angle: 0,
       angularVelocity: 0,
     };
+    this.physics?.resetPositions();
   }
 
   private startLoop(): void {
     this.lastLoopPerfMs = performance.now();
     this.accumulatorMs = 0;
-    this.timerId = window.setInterval(() => {
-      const nowPerf = performance.now();
+
+    const tickFrame = (nowPerf: number) => {
       const elapsed = Math.min(100, Math.max(0, nowPerf - this.lastLoopPerfMs));
       this.lastLoopPerfMs = nowPerf;
       this.accumulatorMs += elapsed;
@@ -318,13 +334,37 @@ export class LocalPracticeTransport implements GameTransport {
         this.ticksSinceSnapshot = 0;
         this.emitSnapshot(nowPerf);
       }
-    }, 8);
+    };
+
+    const onRaf = () => {
+      if (this.rafId === null) return;
+      tickFrame(performance.now());
+      if (this.rafId !== null) {
+        this.rafId = window.requestAnimationFrame(onRaf);
+      }
+    };
+    this.rafId = window.requestAnimationFrame(onRaf);
+
+    // Fallback safety timer if tab is backgrounded while rAF pauses
+    this.timerId = window.setInterval(() => {
+      if (document.hidden) {
+        tickFrame(performance.now());
+      }
+    }, 50);
   }
 
   private stopLoop(): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
+    }
+    if (this.physics) {
+      this.physics.destroy();
+      this.physics = null;
     }
   }
 
@@ -362,7 +402,16 @@ export class LocalPracticeTransport implements GameTransport {
       return this.phase !== prevPhase;
     }
 
-    // PLAYING
+    // PLAYING: consume one queued local input per tick in strict 1:1 sequence with client prediction
+    const nextQueued = this.pendingLocalInputs.shift();
+    if (nextQueued) {
+      this.localAckSeq = nextQueued.seq;
+      this.localInput = {
+        move: nextQueued.move,
+        jump: nextQueued.jump,
+        kick: nextQueued.kick,
+      };
+    }
     const localCmd: KinematicsInput = {
       move: this.localInput.move,
       jump: this.localInput.jump || this.latchedLocalJump,
@@ -488,6 +537,48 @@ export class LocalPracticeTransport implements GameTransport {
     input1: KinematicsInput,
     checkGoals: boolean
   ): PlayerSlot | null {
+    // Use the exact shared Rapier 2D PhysicsWorld once WASM is initialized so Practice matches Online physics 1:1
+    if (!this.physics && isRapierInitialized()) {
+      this.physics = new PhysicsWorld(this.tickRateHz);
+      this.physics.setPlayerState(0, this.players[0].x, this.players[0].y, this.players[0].vx, this.players[0].vy);
+      this.physics.setPlayerState(1, this.players[1].x, this.players[1].y, this.players[1].vx, this.players[1].vy);
+      this.physics.setBallState(
+        this.ball.x,
+        this.ball.y,
+        this.ball.vx,
+        this.ball.vy,
+        this.ball.angle,
+        this.ball.angularVelocity
+      );
+    }
+
+    if (this.physics) {
+      const out = this.physics.step(
+        [
+          { move: input0.move, jump: input0.jump, kick: input0.kick },
+          { move: input1.move, jump: input1.jump, kick: input1.kick },
+        ],
+        checkGoals
+      );
+      this.players[0] = this.physics.getPlayerState(0);
+      this.players[1] = this.physics.getPlayerState(1);
+      this.ball = this.physics.getBallState();
+
+      for (const slot of out.jumpedSlots) {
+        this.emitEvent({ id: this.nextEventId++, type: 'PLAYER_JUMPED', tick: this.tick, slot });
+      }
+      for (const kicked of out.kickedSlots) {
+        this.emitEvent({
+          id: this.nextEventId++,
+          type: 'BALL_KICKED',
+          tick: this.tick,
+          slot: kicked.slot,
+          power: kicked.power,
+        });
+      }
+      return out.scoringSlot;
+    }
+
     const dt = 1 / this.tickRateHz;
     const inputs: [KinematicsInput, KinematicsInput] = [input0, input1];
 
@@ -712,6 +803,7 @@ export class LocalPracticeTransport implements GameTransport {
         vy: k.vy,
         grounded: k.grounded,
         facing: k.facing,
+        move: slot === this.playerSlot ? this.localInput.move : this.botState.cachedMove,
         kickCooldownMs: Math.round(k.kickCooldownMs),
         kickAnimMs: Math.round(k.kickAnimMs),
         ackSeq: slot === this.playerSlot ? this.localAckSeq : 0,

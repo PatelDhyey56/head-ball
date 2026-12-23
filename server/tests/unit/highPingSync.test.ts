@@ -5,11 +5,14 @@ import {
   PLAYER_HALF_HEIGHT,
   PLAYER_SPAWN_Y,
   SNAPSHOT_INTERPOLATION_DELAY_MS,
+  ensureRapierInitialized,
   type WorldSnapshot,
 } from '@headball/shared';
 import { ClockSync } from '../../../client/src/game/ClockSync.js';
 import { InputPredictor } from '../../../client/src/game/InputPredictor.js';
+import { RollbackPredictor } from '../../../client/src/game/RollbackPredictor.js';
 import { SnapshotBuffer } from '../../../client/src/game/SnapshotBuffer.js';
+import { MatchEngine } from '../../src/simulation/MatchEngine.js';
 
 function makeSnapshot(
   tick: number,
@@ -157,5 +160,120 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
       connected: true,
     });
     expect(predictor.getRenderState().grounded).toBe(true);
+  });
+
+  it('re-spaces buffered snapshots after >220ms stalls and smoothly blends post-extrapolation corrections', () => {
+    const buffer = new SnapshotBuffer();
+    buffer.setTickRateHz(60);
+    buffer.setNetworkStats(140, 15);
+
+    buffer.push(makeSnapshot(100, 1000, { ball: { x: 6.0, y: 5.0, vx: 6.0, vy: 0, angle: 0, angularVelocity: 0 } }), 1000);
+    buffer.push(makeSnapshot(102, 1033.33, { ball: { x: 6.2, y: 5.0, vx: 6.0, vy: 0, angle: 0, angularVelocity: 0 } }), 1033.33);
+
+    // Extrapolate at +120ms while waiting for delayed packet -> ball moves right past 6.6m
+    const extrap = buffer.sample(1170, 1 / 60);
+    expect(extrap.ball.x).toBeGreaterThan(6.4);
+
+    // Delayed burst arrives after 280ms stall (actual ball was kicked left to 5.5m)
+    buffer.push(makeSnapshot(104, 1066.67, { ball: { x: 5.7, y: 5.0, vx: -4.0, vy: 0, angle: 0, angularVelocity: 0 } }), 1313.33);
+    buffer.push(makeSnapshot(106, 1100.0, { ball: { x: 5.5, y: 5.0, vx: -4.0, vy: 0, angle: 0, angularVelocity: 0 } }), 1313.33);
+
+    // First interpolated frame after extrapolation must blend smoothly near previous visual x instead of snapping >0.8m in 1 frame
+    const firstBack = buffer.sample(1315, 1 / 60);
+    expect(Math.abs(firstBack.ball.x - extrap.ball.x)).toBeLessThan(0.25);
+
+    // Over subsequent frames, visual offset decays smoothly toward the true interpolated ball (~5.5m)
+    let settled = firstBack;
+    for (let i = 1; i <= 15; i++) {
+      settled = buffer.sample(1315 + i * 16.67, 1 / 60);
+    }
+    expect(settled.ball.x).toBeLessThan(firstBack.ball.x);
+  });
+
+  it('predicts local ball kicks at frame 0 and reconciles deterministically via Rapier rollback', async () => {
+    await ensureRapierInitialized();
+
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+
+    // Place ball right in front of P0
+    engine.physics.setPlayerState(0, 4.2, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(4.9, PLAYER_SPAWN_Y + 0.1, 0, 0);
+    const initialSnap = engine.buildSnapshot(nowMs);
+
+    const rollback = new RollbackPredictor(0);
+    rollback.setTickRateHz(60);
+    rollback.reset(0, initialSnap);
+    expect(rollback.isPhysicsReady()).toBe(true);
+
+    // Frame 0: P0 moves + kicks locally -> ball immediately gains forward velocity
+    const step1 = rollback.stepLocalInput({ move: 1, jump: false, kick: true }, nowMs, true);
+    expect(step1.localKicked).toBe(true);
+    expect(rollback.getRenderState().ball.vx).toBeGreaterThan(2.0);
+
+    // Simulate 4 more unacknowledged ticks in flight (high ping)
+    const sentMessages = [step1.message!];
+    for (let i = 0; i < 4; i++) {
+      nowMs += 16.67;
+      const s = rollback.stepLocalInput({ move: 1, jump: false, kick: false }, nowMs, true);
+      sentMessages.push(s.message!);
+    }
+    const predictedBeforeAck = rollback.getRenderState();
+
+    // Server processes all 5 inputs and sends authoritative snapshot
+    for (const msg of sentMessages) {
+      engine.acceptInput(0, msg, nowMs);
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    const serverSnap = engine.buildSnapshot(nowMs);
+
+    rollback.reconcile(serverSnap, false);
+    const afterReconcile = rollback.getRenderState();
+    expect(rollback.getReconciliationError()).toBeLessThan(0.05);
+    expect(Math.abs(afterReconcile.ball.x - predictedBeforeAck.ball.x)).toBeLessThan(0.15);
+
+    // Now test opponent misprediction rollback + smooth visual damping
+    const prevBallX = afterReconcile.ball.x;
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      rollback.stepLocalInput({ move: 0, jump: false, kick: false }, nowMs, true);
+    }
+    const beforeMispredict = rollback.getRenderState().ball.x;
+
+    // Server snapshot arrives where opponent kicked ball backward by ~1.2m (< 3.5m reset threshold)
+    const mispredictSnap: WorldSnapshot = {
+      ...serverSnap,
+      tick: serverSnap.tick + 1,
+      ball: { x: beforeMispredict - 1.2, y: 5.0, vx: -9.0, vy: -2.0, angle: 0, angularVelocity: -3 },
+      players: [
+        { ...serverSnap.players[0]!, ackSeq: rollback.getPendingCount() > 0 ? serverSnap.players[0]!.ackSeq : 0 },
+        { ...serverSnap.players[1]!, move: -1 },
+      ],
+    };
+    rollback.reconcile(mispredictSnap, false);
+    const firstSmooth = rollback.getRenderState().ball.x;
+    expect(Math.abs(firstSmooth - beforeMispredict)).toBeLessThan(0.25);
+
+    for (let i = 0; i < 15; i++) {
+      rollback.decayVisualErrors(1 / 60);
+    }
+    const decayed = rollback.getRenderState().ball.x;
+    expect(decayed).toBeLessThan(prevBallX);
+
+    rollback.destroy();
+    engine.destroy();
   });
 });

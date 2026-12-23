@@ -491,6 +491,7 @@ export class MatchEngine {
         vy: Number(k.vy.toFixed(4)),
         grounded: k.grounded,
         facing: k.facing,
+        move: meta.activeInput.move,
         kickCooldownMs: Math.round(k.kickCooldownMs),
         kickAnimMs: Math.round(k.kickAnimMs),
         ackSeq: meta.lastAckSeq,

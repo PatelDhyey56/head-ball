@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@dimforge/rapier2d-compat": "^0.21.0",
     "@headball/shared": "*",
     "colyseus.js": "^0.16.22",
     "jsqr": "^1.4.0",

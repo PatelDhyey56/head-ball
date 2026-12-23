@@ -132,8 +132,22 @@ export class SnapshotBuffer {
   private tickDtMs = 1000 / DEFAULT_TICK_RATE_HZ;
   private networkRttMs = 0;
   private networkJitterMs = 0;
+  private observedSnapshotIntervalMs = 33.33;
   private baseDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
   private effectiveDelayMs = SNAPSHOT_INTERPOLATION_DELAY_MS;
+
+  // Smooths brief extrapolation-to-interpolation frame mismatches without affecting goal/kickoff teleports
+  private lastSampledBall: { x: number; y: number } | null = null;
+  private ballVisualOffset = { x: 0, y: 0 };
+  private lastSampledPlayers: [{ x: number; y: number } | null, { x: number; y: number } | null] = [
+    null,
+    null,
+  ];
+  private playerVisualOffsets: [{ x: number; y: number }, { x: number; y: number }] = [
+    { x: 0, y: 0 },
+    { x: 0, y: 0 },
+  ];
+  private lastModeWasExtrap = false;
 
   setTickRateHz(tickRateHz: number): void {
     if (Number.isFinite(tickRateHz) && tickRateHz > 0) {
@@ -193,13 +207,23 @@ export class SnapshotBuffer {
         const instantJitter = Math.abs(arrivalDelta - serverDelta);
         const alpha = instantJitter > this.arrivalJitterMs ? 0.28 : 0.07;
         this.arrivalJitterMs = lerp(this.arrivalJitterMs, Math.min(120, instantJitter), alpha);
+        this.observedSnapshotIntervalMs = lerp(
+          this.observedSnapshotIntervalMs,
+          clamp(serverDelta, 16, 100),
+          0.15
+        );
       }
 
       // Maintain smooth server-paced playout timestamps so TCP packet bunching never teleports the ball
-      const stepMs = clamp(serverDelta > 0 ? serverDelta : 33.33, 1, 350);
+      const stepMs = clamp(serverDelta > 0 ? serverDelta : this.observedSnapshotIntervalMs, 1, 350);
       const expectedPlayout = prev.playoutPerfMs + stepMs;
       const drift = nowPerfMs - expectedPlayout;
       if (Math.abs(drift) > 220) {
+        // Re-space existing entries forward with the new anchor so a stall never leaves a 220ms+ slow-mo hole
+        const shift = nowPerfMs - expectedPlayout;
+        for (const entry of this.buffer) {
+          entry.playoutPerfMs += shift;
+        }
         playoutPerfMs = nowPerfMs;
       } else {
         // Symmetric gentle tracking preserves jitter headroom after bursts
@@ -228,6 +252,14 @@ export class SnapshotBuffer {
     this.lastAcceptedTick = seedSnapshot ? seedSnapshot.tick : -1;
     this.lastReceivedPerfMs = seedSnapshot ? nowPerfMs : 0;
     this.arrivalJitterMs = 0;
+    this.lastSampledBall = null;
+    this.ballVisualOffset = { x: 0, y: 0 };
+    this.lastSampledPlayers = [null, null];
+    this.playerVisualOffsets = [
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+    ];
+    this.lastModeWasExtrap = false;
     if (seedSnapshot) {
       this.buffer.push({
         playoutPerfMs: nowPerfMs,
@@ -247,14 +279,15 @@ export class SnapshotBuffer {
   }
 
   private computeAdaptiveDelayMs(): number {
-    // At low ping (<80ms) keep tight baseDelayMs; at 150ms+ RTT add a modest TCP-jitter safety floor
+    // Respect at least 1.25x snapshot interval; at <80ms RTT keep 45ms, at >100ms RTT scale headroom smoothly
+    const intervalFloor = Math.max(this.baseDelayMs, this.observedSnapshotIntervalMs * 1.25);
     const highRttFloor =
-      this.networkRttMs >= 80 ? Math.min(35, (this.networkRttMs - 80) * 0.25) : 0;
-    const jitterMargin = Math.max(this.arrivalJitterMs, this.networkJitterMs * 0.5) * 1.5;
+      this.networkRttMs >= 80 ? Math.min(45, (this.networkRttMs - 80) * 0.3) : 0;
+    const jitterMargin = Math.max(this.arrivalJitterMs, this.networkJitterMs * 0.5) * 1.6;
     const adaptiveDelayMs = clamp(
-      this.baseDelayMs + highRttFloor + jitterMargin,
-      this.baseDelayMs,
-      200
+      intervalFloor + highRttFloor + jitterMargin,
+      intervalFloor,
+      220
     );
     this.effectiveDelayMs = adaptiveDelayMs;
     return adaptiveDelayMs;
@@ -286,30 +319,122 @@ export class SnapshotBuffer {
     return this.buffer[0].snapshot.tick;
   }
 
-  sample(nowPerfMs: number): InterpolatedWorld {
+  sample(nowPerfMs: number, dtSeconds: number = 1 / 60): InterpolatedWorld {
+    const { world: raw, isExtrapolated } = this.sampleRaw(nowPerfMs);
+
+    // Detect transitions out of extrapolation or sudden post-drop frame jumps and smooth them cleanly
+    const transitionFromExtrap = this.lastModeWasExtrap && !isExtrapolated;
+    this.lastModeWasExtrap = isExtrapolated;
+
+    const decay = Math.exp(-14 * Math.max(0.001, Math.min(0.1, dtSeconds)));
+
+    // Ball smoothing
+    if (this.lastSampledBall) {
+      const prevVisualX = this.lastSampledBall.x + this.ballVisualOffset.x;
+      const prevVisualY = this.lastSampledBall.y + this.ballVisualOffset.y;
+      const rawJumpDist = Math.hypot(
+        raw.ball.x - this.lastSampledBall.x,
+        raw.ball.y - this.lastSampledBall.y
+      );
+      if (rawJumpDist >= 3.5) {
+        // Intentional goal/kickoff reset: snap immediately
+        this.ballVisualOffset = { x: 0, y: 0 };
+      } else if (transitionFromExtrap || rawJumpDist > 0.35) {
+        this.ballVisualOffset = {
+          x: prevVisualX - raw.ball.x,
+          y: prevVisualY - raw.ball.y,
+        };
+      } else {
+        this.ballVisualOffset.x *= decay;
+        this.ballVisualOffset.y *= decay;
+        if (Math.abs(this.ballVisualOffset.x) < 0.002) this.ballVisualOffset.x = 0;
+        if (Math.abs(this.ballVisualOffset.y) < 0.002) this.ballVisualOffset.y = 0;
+      }
+    }
+    this.lastSampledBall = { x: raw.ball.x, y: raw.ball.y };
+
+    // Remote/snapshot player smoothing
+    const smoothedPlayers: [PlayerSnapshot | null, PlayerSnapshot | null] = [
+      raw.players[0],
+      raw.players[1],
+    ];
+    for (const slot of [0, 1] as const) {
+      const p = raw.players[slot];
+      const prevP = this.lastSampledPlayers[slot];
+      const offset = this.playerVisualOffsets[slot];
+      if (!p) {
+        this.lastSampledPlayers[slot] = null;
+        offset.x = 0;
+        offset.y = 0;
+        continue;
+      }
+      if (prevP) {
+        const prevVisualX = prevP.x + offset.x;
+        const prevVisualY = prevP.y + offset.y;
+        const rawJumpDist = Math.hypot(p.x - prevP.x, p.y - prevP.y);
+        if (rawJumpDist >= 3.0) {
+          offset.x = 0;
+          offset.y = 0;
+        } else if (transitionFromExtrap || rawJumpDist > 0.25) {
+          offset.x = prevVisualX - p.x;
+          offset.y = prevVisualY - p.y;
+        } else {
+          offset.x *= decay;
+          offset.y *= decay;
+          if (Math.abs(offset.x) < 0.002) offset.x = 0;
+          if (Math.abs(offset.y) < 0.002) offset.y = 0;
+        }
+      }
+      this.lastSampledPlayers[slot] = { x: p.x, y: p.y };
+      smoothedPlayers[slot] = {
+        ...p,
+        x: p.x + offset.x,
+        y: p.y + offset.y,
+      };
+    }
+
+    return {
+      ball: {
+        ...raw.ball,
+        x: raw.ball.x + this.ballVisualOffset.x,
+        y: raw.ball.y + this.ballVisualOffset.y,
+      },
+      players: smoothedPlayers,
+      latestSnapshot: raw.latestSnapshot,
+      renderTick: raw.renderTick,
+    };
+  }
+
+  private sampleRaw(nowPerfMs: number): { world: InterpolatedWorld; isExtrapolated: boolean } {
     if (this.buffer.length === 0) {
       return {
-        ball: {
-          x: BALL_SPAWN_X,
-          y: BALL_SPAWN_Y,
-          vx: 0,
-          vy: 0,
-          angle: 0,
-          angularVelocity: 0,
+        isExtrapolated: false,
+        world: {
+          ball: {
+            x: BALL_SPAWN_X,
+            y: BALL_SPAWN_Y,
+            vx: 0,
+            vy: 0,
+            angle: 0,
+            angularVelocity: 0,
+          },
+          players: [null, null],
+          latestSnapshot: null,
+          renderTick: 0,
         },
-        players: [null, null],
-        latestSnapshot: null,
-        renderTick: 0,
       };
     }
 
     const latestEntry = this.buffer[this.buffer.length - 1];
     if (this.buffer.length === 1) {
       return {
-        ball: latestEntry.snapshot.ball,
-        players: latestEntry.snapshot.players,
-        latestSnapshot: latestEntry.snapshot,
-        renderTick: latestEntry.snapshot.tick,
+        isExtrapolated: false,
+        world: {
+          ball: latestEntry.snapshot.ball,
+          players: latestEntry.snapshot.players,
+          latestSnapshot: latestEntry.snapshot,
+          renderTick: latestEntry.snapshot.tick,
+        },
       };
     }
 
@@ -326,13 +451,16 @@ export class SnapshotBuffer {
         const alpha = span > 0 ? clamp((targetRenderTime - older.playoutPerfMs) / span, 0, 1) : 1;
 
         return {
-          ball: interpolateBall(older.snapshot.ball, newer.snapshot.ball, alpha),
-          players: [
-            interpolatePlayer(older.snapshot.players[0], newer.snapshot.players[0], alpha),
-            interpolatePlayer(older.snapshot.players[1], newer.snapshot.players[1], alpha),
-          ],
-          latestSnapshot: latestEntry.snapshot,
-          renderTick: lerp(older.snapshot.tick, newer.snapshot.tick, alpha),
+          isExtrapolated: false,
+          world: {
+            ball: interpolateBall(older.snapshot.ball, newer.snapshot.ball, alpha),
+            players: [
+              interpolatePlayer(older.snapshot.players[0], newer.snapshot.players[0], alpha),
+              interpolatePlayer(older.snapshot.players[1], newer.snapshot.players[1], alpha),
+            ],
+            latestSnapshot: latestEntry.snapshot,
+            renderTick: lerp(older.snapshot.tick, newer.snapshot.tick, alpha),
+          },
         };
       }
     }
@@ -440,19 +568,25 @@ export class SnapshotBuffer {
       }
 
       return {
-        ball,
-        players: [extrapP0, extrapP1],
-        latestSnapshot: latest,
-        renderTick: latest.tick + extrapMs / this.tickDtMs,
+        isExtrapolated: true,
+        world: {
+          ball,
+          players: [extrapP0, extrapP1],
+          latestSnapshot: latest,
+          renderTick: latest.tick + extrapMs / this.tickDtMs,
+        },
       };
     }
 
     const oldest = this.buffer[0].snapshot;
     return {
-      ball: oldest.ball,
-      players: oldest.players,
-      latestSnapshot: latestEntry.snapshot,
-      renderTick: oldest.tick,
+      isExtrapolated: false,
+      world: {
+        ball: oldest.ball,
+        players: oldest.players,
+        latestSnapshot: latestEntry.snapshot,
+        renderTick: oldest.tick,
+      },
     };
   }
 }
