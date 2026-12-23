@@ -39,6 +39,7 @@ export interface BallSnapshot {
   vy: number;
   angle: number;
   angularVelocity: number;
+  passThroughSlot?: PlayerSlot | null;
 }
 
 export interface WorldSnapshot {

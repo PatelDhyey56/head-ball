@@ -315,4 +315,56 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
 
     engine.destroy();
   });
+
+  it('allows kicked ball wedged between two face-to-face players to pass the blocker and releases passive squeezes', () => {
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    expect(engine.phase).toBe('PLAYING');
+
+    // Both players standing face-to-face with the ball pinned right between them on the turf
+    engine.physics.setPlayerState(0, 7.25, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setPlayerState(1, 8.75, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(8.0, GROUND_Y - BALL_RADIUS, 0, 0);
+
+    // Passive squeeze while both push inward should pop the ball upward instead of staying deadlocked
+    engine.acceptInput(0, { seq: 1, move: 1, jump: false, kick: false, clientTime: nowMs }, nowMs);
+    engine.acceptInput(1, { seq: 1, move: -1, jump: false, kick: false, clientTime: nowMs }, nowMs);
+    nowMs += 16.67;
+    engine.stepTick(nowMs);
+    expect(engine.physics.getBallState().vy).toBeLessThan(-0.5);
+
+    // Reset pinned ball between them and have Player 0 kick while Player 1 stands directly blocking
+    engine.physics.setPlayerState(0, 7.25, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setPlayerState(1, 8.75, PLAYER_SPAWN_Y, 0, 0);
+    engine.physics.setBallState(8.0, GROUND_Y - BALL_RADIUS, 0, 0);
+
+    engine.acceptInput(0, { seq: 2, move: 1, jump: false, kick: true, clientTime: nowMs }, nowMs);
+    engine.acceptInput(1, { seq: 2, move: -1, jump: false, kick: false, clientTime: nowMs }, nowMs);
+
+    // Step 15 ticks (~250ms): ball must pass cleanly past Player 1 instead of getting trapped
+    for (let i = 0; i < 15; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+
+    const ballAfter = engine.physics.getBallState();
+    const p1After = engine.physics.getPlayerState(1);
+    expect(ballAfter.x).toBeGreaterThan(p1After.x + BALL_RADIUS);
+    expect(ballAfter.passThroughSlot).toBeNull();
+
+    engine.destroy();
+  });
 });

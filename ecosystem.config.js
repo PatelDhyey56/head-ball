@@ -2,7 +2,7 @@
 module.exports = {
     apps: [
         {
-            name: "headball-server",
+            name: "headball-server:4020",
             cwd: "./",
             script: "npm",
             args: "run start",
@@ -16,7 +16,7 @@ module.exports = {
             }
         },
         {
-            name: "headball-client",
+            name: "headball-frontend:4019",
             cwd: "./",
             script: "node_modules/serve/build/main.js",
             args: "-s client/dist -l 4019",

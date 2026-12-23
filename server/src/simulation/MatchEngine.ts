@@ -515,6 +515,7 @@ export class MatchEngine {
         vy: Number(ball.vy.toFixed(4)),
         angle: Number(ball.angle.toFixed(4)),
         angularVelocity: Number(ball.angularVelocity.toFixed(4)),
+        ...(ball.passThroughSlot !== null ? { passThroughSlot: ball.passThroughSlot } : {}),
       },
       pausedForDisconnect: this.pausedForDisconnect,
       tickDurationMs,

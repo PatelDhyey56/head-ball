@@ -333,7 +333,8 @@ export class RollbackPredictor {
         snapshot.ball.vx,
         snapshot.ball.vy,
         snapshot.ball.angle,
-        snapshot.ball.angularVelocity
+        snapshot.ball.angularVelocity,
+        snapshot.ball.passThroughSlot ?? null
       );
 
       for (const queued of replayQueue) {
@@ -562,7 +563,8 @@ export class RollbackPredictor {
       this.ballState.vx,
       this.ballState.vy,
       this.ballState.angle,
-      this.ballState.angularVelocity
+      this.ballState.angularVelocity,
+      this.ballState.passThroughSlot ?? null
     );
   }
 }

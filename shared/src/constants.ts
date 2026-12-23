@@ -63,6 +63,8 @@ export const KICK_ANIM_DURATION_MS = 180;
 // Collision bitmasks (upper 16 bits = membership, lower 16 bits = filter)
 export const COLLISION_GROUP_WORLD = 0x0001;
 export const COLLISION_GROUP_PLAYER = 0x0002;
+export const COLLISION_GROUP_PLAYER_0 = 0x0002;
+export const COLLISION_GROUP_PLAYER_1 = 0x0010;
 export const COLLISION_GROUP_BALL = 0x0004;
 export const COLLISION_GROUP_GOAL_SENSOR = 0x0008;
 

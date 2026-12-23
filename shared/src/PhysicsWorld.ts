@@ -12,7 +12,8 @@ import {
   CEILING_Y,
   COLLISION_GROUP_BALL,
   COLLISION_GROUP_GOAL_SENSOR,
-  COLLISION_GROUP_PLAYER,
+  COLLISION_GROUP_PLAYER_0,
+  COLLISION_GROUP_PLAYER_1,
   COLLISION_GROUP_WORLD,
   CROSSBAR_RADIUS,
   GOAL_TOP_Y,
@@ -88,6 +89,8 @@ export class PhysicsWorld {
   private readonly rightGoalSensor: RAPIER.Collider;
   private readonly players: [PhysicsPlayerRuntime, PhysicsPlayerRuntime];
   private stepDtSeconds: number;
+  private passThroughSlot: PlayerSlot | null = null;
+  private passThroughMs = 0;
 
   constructor(tickRateHz: number) {
     this.stepDtSeconds = 1 / tickRateHz;
@@ -96,15 +99,19 @@ export class PhysicsWorld {
 
     const worldGroups = makeCollisionGroups(
       COLLISION_GROUP_WORLD,
-      COLLISION_GROUP_PLAYER | COLLISION_GROUP_BALL
+      COLLISION_GROUP_PLAYER_0 | COLLISION_GROUP_PLAYER_1 | COLLISION_GROUP_BALL
     );
     const ballGroups = makeCollisionGroups(
       COLLISION_GROUP_BALL,
-      COLLISION_GROUP_WORLD | COLLISION_GROUP_PLAYER | COLLISION_GROUP_GOAL_SENSOR
+      COLLISION_GROUP_WORLD | COLLISION_GROUP_PLAYER_0 | COLLISION_GROUP_PLAYER_1 | COLLISION_GROUP_GOAL_SENSOR
     );
-    const playerGroups = makeCollisionGroups(
-      COLLISION_GROUP_PLAYER,
-      COLLISION_GROUP_WORLD | COLLISION_GROUP_PLAYER | COLLISION_GROUP_BALL
+    const player0Groups = makeCollisionGroups(
+      COLLISION_GROUP_PLAYER_0,
+      COLLISION_GROUP_WORLD | COLLISION_GROUP_PLAYER_0 | COLLISION_GROUP_PLAYER_1 | COLLISION_GROUP_BALL
+    );
+    const player1Groups = makeCollisionGroups(
+      COLLISION_GROUP_PLAYER_1,
+      COLLISION_GROUP_WORLD | COLLISION_GROUP_PLAYER_0 | COLLISION_GROUP_PLAYER_1 | COLLISION_GROUP_BALL
     );
     const sensorGroups = makeCollisionGroups(COLLISION_GROUP_GOAL_SENSOR, COLLISION_GROUP_BALL);
 
@@ -241,9 +248,29 @@ export class PhysicsWorld {
 
     // Players
     this.players = [
-      this.createPlayerRuntime(0, playerGroups),
-      this.createPlayerRuntime(1, playerGroups),
+      this.createPlayerRuntime(0, player0Groups),
+      this.createPlayerRuntime(1, player1Groups),
     ];
+  }
+
+  private applyBallCollisionFilter(): void {
+    let filter =
+      COLLISION_GROUP_WORLD |
+      COLLISION_GROUP_PLAYER_0 |
+      COLLISION_GROUP_PLAYER_1 |
+      COLLISION_GROUP_GOAL_SENSOR;
+    if (this.passThroughSlot === 0) {
+      filter &= ~COLLISION_GROUP_PLAYER_0;
+    } else if (this.passThroughSlot === 1) {
+      filter &= ~COLLISION_GROUP_PLAYER_1;
+    }
+    this.ballCollider.setCollisionGroups(makeCollisionGroups(COLLISION_GROUP_BALL, filter));
+  }
+
+  setBallPassThrough(slot: PlayerSlot | null, durationMs = 220): void {
+    this.passThroughSlot = slot;
+    this.passThroughMs = slot !== null ? durationMs : 0;
+    this.applyBallCollisionFilter();
   }
 
   private createStaticBox(
@@ -351,6 +378,7 @@ export class PhysicsWorld {
     this.ballBody.setLinvel({ x: 0, y: 0 }, true);
     this.ballBody.setAngvel(0, true);
     this.ballBody.setRotation(0, true);
+    this.setBallPassThrough(null);
   }
 
   setBallState(
@@ -359,12 +387,14 @@ export class PhysicsWorld {
     vx: number,
     vy: number,
     angle = 0,
-    angularVelocity = 0
+    angularVelocity = 0,
+    passThroughSlot: PlayerSlot | null = null
   ): void {
     this.ballBody.setTranslation({ x, y }, true);
     this.ballBody.setLinvel({ x: vx, y: vy }, true);
     this.ballBody.setRotation(angle, true);
     this.ballBody.setAngvel(angularVelocity, true);
+    this.setBallPassThrough(passThroughSlot, passThroughSlot !== null ? 220 : 0);
   }
 
   setPlayerState(slot: PlayerSlot, x: number, y: number, vx = 0, vy = 0): void {
@@ -479,9 +509,27 @@ export class PhysicsWorld {
     // Apply kick impulses deterministically (simultaneous kicks combine cleanly without slot-order bias)
     if (pendingKicks.length === 1) {
       const k = pendingKicks[0];
-      this.ballBody.applyImpulse({ x: k.impulseX, y: k.impulseY }, true);
+      const kickerPos = this.players[k.slot].body.translation();
+      const otherSlot: PlayerSlot = k.slot === 0 ? 1 : 0;
+      const otherPos = this.players[otherSlot].body.translation();
+      const otherInFront = (otherPos.x - kickerPos.x) * k.facing > 0;
+      const otherBlockingBall =
+        otherInFront &&
+        Math.abs(otherPos.x - ballPosSnapshot.x) <= PLAYER_RADIUS + BALL_RADIUS + 0.65 &&
+        Math.abs(otherPos.y - ballPosSnapshot.y) <= PLAYER_HALF_HEIGHT + BALL_RADIUS + 0.45;
+
+      let impulseX = k.impulseX;
+      let impulseY = k.impulseY;
+      if (otherBlockingBall) {
+        // When both players pin the ball between them, let the kicked ball chip forward and pass the blocker
+        impulseX *= 1.15;
+        impulseY -= 0.85;
+        this.setBallPassThrough(otherSlot, 220);
+      }
+
+      this.ballBody.applyImpulse({ x: impulseX, y: impulseY }, true);
       this.ballBody.applyTorqueImpulse(k.facing * 0.45, true);
-      kickedSlots.push({ slot: k.slot, power: Number(k.power.toFixed(2)) });
+      kickedSlots.push({ slot: k.slot, power: Number(Math.hypot(impulseX, impulseY).toFixed(2)) });
     } else if (pendingKicks.length === 2) {
       const [k0, k1] = pendingKicks;
       const combinedX = k0.impulseX + k1.impulseX;
@@ -492,10 +540,43 @@ export class PhysicsWorld {
         { slot: k0.slot, power: Number(k0.power.toFixed(2)) },
         { slot: k1.slot, power: Number(k1.power.toFixed(2)) }
       );
+    } else if (this.passThroughSlot === null) {
+      // Passive squeeze release: if both players pin a stalled ball between them, pop it slightly upward
+      const p0Pos = this.players[0].body.translation();
+      const p1Pos = this.players[1].body.translation();
+      const leftX = Math.min(p0Pos.x, p1Pos.x);
+      const rightX = Math.max(p0Pos.x, p1Pos.x);
+      const ballVelNow = this.ballBody.linvel();
+      const maxTouchDist = PLAYER_RADIUS + BALL_RADIUS + 0.16;
+      const wedgedHorizontally =
+        ballPosSnapshot.x >= leftX &&
+        ballPosSnapshot.x <= rightX &&
+        rightX - leftX <= (PLAYER_RADIUS + BALL_RADIUS) * 2.35 &&
+        Math.abs(ballPosSnapshot.x - p0Pos.x) <= maxTouchDist &&
+        Math.abs(ballPosSnapshot.x - p1Pos.x) <= maxTouchDist &&
+        Math.abs(ballPosSnapshot.y - p0Pos.y) <= PLAYER_HALF_HEIGHT + BALL_RADIUS + 0.15 &&
+        Math.abs(ballPosSnapshot.y - p1Pos.y) <= PLAYER_HALF_HEIGHT + BALL_RADIUS + 0.15;
+
+      if (wedgedHorizontally && Math.abs(ballVelNow.x) < 1.2 && Math.abs(ballVelNow.y) < 1.2) {
+        this.ballBody.applyImpulse({ x: 0, y: -0.95 }, true);
+      }
     }
 
     // 2. Step Rapier 2D physics world
     this.world.step();
+
+    // Update pass-through timer and restore full player-ball collision once ball clears the blocker
+    if (this.passThroughSlot !== null) {
+      this.passThroughMs -= this.stepDtSeconds * 1000;
+      const blockerPos = this.players[this.passThroughSlot].body.translation();
+      const newBallPos = this.ballBody.translation();
+      const clearedBlocker =
+        Math.hypot(newBallPos.x - blockerPos.x, newBallPos.y - blockerPos.y) >
+        PLAYER_RADIUS + BALL_RADIUS + 0.22;
+      if ((this.passThroughMs <= 0 && clearedBlocker) || this.passThroughMs <= -120) {
+        this.setBallPassThrough(null);
+      }
+    }
 
     // 3. Enforce hard pitch bounds on players & speed cap on ball
     for (const slot of [0, 1] as const) {
@@ -586,6 +667,7 @@ export class PhysicsWorld {
     vy: number;
     angle: number;
     angularVelocity: number;
+    passThroughSlot: PlayerSlot | null;
   } {
     const pos = this.ballBody.translation();
     const vel = this.ballBody.linvel();
@@ -596,6 +678,7 @@ export class PhysicsWorld {
       vy: vel.y,
       angle: this.ballBody.rotation(),
       angularVelocity: this.ballBody.angvel(),
+      passThroughSlot: this.passThroughSlot,
     };
   }
 
