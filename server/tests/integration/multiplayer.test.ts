@@ -234,4 +234,61 @@ describe('Multiplayer integration tests (Colyseus + Rapier 2D)', () => {
 
     await roomA.leave(true);
   });
+
+  it('returns proper CORS and Private-Network headers on both /api/rooms and /matchmake room join routes', async () => {
+    const testOrigin = `http://${server.connectHost}:5173`;
+
+    // Preflight on /api/rooms/:code
+    const apiPreflight = await fetch(`${httpBase}/api/rooms/ABC234`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: testOrigin,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(apiPreflight.status).toBe(204);
+    expect(apiPreflight.headers.get('access-control-allow-origin')).toBe(testOrigin);
+    expect(apiPreflight.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(apiPreflight.headers.get('access-control-allow-private-network')).toBe('true');
+
+    // Preflight on Colyseus /matchmake/joinById/*
+    const mmPreflight = await fetch(`${httpBase}/matchmake/joinById/testroom`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: testOrigin,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(mmPreflight.status).toBe(204);
+    expect(mmPreflight.headers.get('access-control-allow-origin')).toBe(testOrigin);
+    expect(mmPreflight.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(mmPreflight.headers.get('access-control-allow-private-network')).toBe('true');
+
+    // Verify same-hostname cross-port access is still allowed even when CLIENT_ORIGIN is restricted
+    const restrictedServer = await startHeadBallServer({
+      port: 0,
+      clientOrigin: 'https://example.com',
+    });
+    try {
+      const sameHostOrigin = `http://${restrictedServer.connectHost}:5173`;
+      const resApi = await fetch(`http://${restrictedServer.connectHost}:${restrictedServer.port}/api/rooms/BAD01O`, {
+        headers: { Origin: sameHostOrigin },
+      });
+      expect(resApi.headers.get('access-control-allow-origin')).toBe(sameHostOrigin);
+
+      const resMm = await fetch(
+        `http://${restrictedServer.connectHost}:${restrictedServer.port}/matchmake/joinById/testroom`,
+        {
+          method: 'OPTIONS',
+          headers: { Origin: sameHostOrigin, 'Access-Control-Request-Method': 'POST' },
+        }
+      );
+      expect(resMm.headers.get('access-control-allow-origin')).toBe(sameHostOrigin);
+    } finally {
+      await restrictedServer.close();
+    }
+  });
 });

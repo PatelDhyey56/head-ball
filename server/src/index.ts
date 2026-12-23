@@ -1,10 +1,11 @@
 import http from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
-import { Server } from '@colyseus/core';
+import { Server, matchMaker } from '@colyseus/core';
 import { WebSocketTransport } from '@colyseus/ws-transport';
 import { HEAD_BALL_ROOM_NAME } from '@headball/shared';
 import { loadServerConfig, type ServerConfig } from './config.js';
@@ -12,6 +13,48 @@ import { logger } from './logger.js';
 import { HeadBallRoom } from './rooms/HeadBallRoom.js';
 import { roomRegistry } from './rooms/roomRegistry.js';
 import { ensureRapierInitialized } from './simulation/PhysicsWorld.js';
+
+function extractHostname(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']');
+    return endBracket > 0 ? trimmed.slice(1, endBracket) : trimmed;
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+function isOriginAllowed(
+  requestOrigin: string | undefined,
+  hostHeader: string | undefined,
+  allowedOrigins: string[] | null
+): boolean {
+  if (!requestOrigin || !allowedOrigins) {
+    return true;
+  }
+
+  const normalizedOrigin = requestOrigin.replace(/\/+$/, '').toLowerCase();
+  if (allowedOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  try {
+    const parsedOrigin = new URL(requestOrigin);
+    if (allowedOrigins.includes(parsedOrigin.hostname.toLowerCase())) {
+      return true;
+    }
+    if (hostHeader) {
+      const reqHostname = extractHostname(hostHeader);
+      if (parsedOrigin.hostname.toLowerCase() === reqHostname) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
 
 export interface StartedServer {
   app: express.Express;
@@ -37,37 +80,52 @@ export async function startHeadBallServer(
       ? null
       : config.clientOrigin
           .split(',')
-          .map((item) => item.trim())
+          .map((item) => item.trim().replace(/\/+$/, '').toLowerCase())
           .filter(Boolean);
 
-  app.use(
-    cors((req, callback) => {
-      const requestOrigin = req.headers.origin;
-      const forwardedHost = req.headers['x-forwarded-host'];
-      const hostHeader =
-        (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+  const checkRequestOrigin = (req: {
+    headers: http.IncomingHttpHeaders;
+  }): { allow: boolean; origin?: string } => {
+    const rawOrigin = req.headers.origin;
+    const requestOrigin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost =
+      (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+    const hostHeader = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+    return {
+      allow: isOriginAllowed(requestOrigin, hostHeader, allowedOrigins),
+      origin: requestOrigin,
+    };
+  };
 
-      let isSameHost = false;
-      if (requestOrigin && hostHeader) {
-        try {
-          isSameHost = new URL(requestOrigin).host === hostHeader;
-        } catch {
-          isSameHost = false;
-        }
-      }
+  // Support Chrome Private Network Access (PNA) preflights when frontend accesses a LAN IP backend
+  app.use((req, res, next) => {
+    if (req.headers['access-control-request-private-network'] === 'true') {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+    next();
+  });
 
-      const allow =
-        !requestOrigin ||
-        !allowedOrigins ||
-        isSameHost ||
-        allowedOrigins.includes(requestOrigin);
+  const corsMiddleware = cors((req, callback) => {
+    const { allow } = checkRequestOrigin(req);
+    callback(null, {
+      origin: allow,
+      credentials: true,
+      methods: ['GET', 'POST', 'OPTIONS'],
+      allowedHeaders: [
+        'Origin',
+        'X-Requested-With',
+        'Content-Type',
+        'Accept',
+        'Authorization',
+        'Cache-Control',
+        'Pragma',
+      ],
+    });
+  });
 
-      callback(null, {
-        origin: allow,
-        credentials: true,
-      });
-    })
-  );
+  app.use(corsMiddleware);
+  app.options('*', corsMiddleware);
   app.use(express.json());
 
   app.get('/health', (_req, res) => {
@@ -120,6 +178,26 @@ export async function startHeadBallServer(
   httpServer.on('connection', (socket) => {
     socket.setNoDelay(true);
   });
+
+  // Ensure Colyseus /matchmake/* routes obey CLIENT_ORIGIN, same-hostname cross-port calls, and Chrome PNA preflights
+  matchMaker.controller.DEFAULT_CORS_HEADERS['Access-Control-Allow-Headers'] =
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control, Pragma';
+  matchMaker.controller.getCorsHeaders = (req: IncomingMessage) => {
+    const { allow, origin } = checkRequestOrigin(req);
+    const headers: Record<string, string> = {
+      Vary: 'Origin',
+    };
+    if (req.headers['access-control-request-private-network'] === 'true') {
+      headers['Access-Control-Allow-Private-Network'] = 'true';
+    }
+    if (allow) {
+      headers['Access-Control-Allow-Origin'] = origin || '*';
+      headers['Access-Control-Allow-Credentials'] = 'true';
+    } else {
+      headers['Access-Control-Allow-Origin'] = 'null';
+    }
+    return headers;
+  };
 
   const gameServer = new Server({
     transport: new WebSocketTransport({

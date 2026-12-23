@@ -89,6 +89,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': devBackendTarget,
         '/health': devBackendTarget,
+        '/matchmake': devBackendTarget,
       },
     },
     preview: {
@@ -97,6 +98,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': devBackendTarget,
         '/health': devBackendTarget,
+        '/matchmake': devBackendTarget,
       },
     },
   };
