@@ -21,13 +21,13 @@ npm run build:shared
 npm run dev
 ```
 
-This starts (using `BACKEND_PORT` / `FRONTEND_PORT` from root `.env` or your shell environment):
-- **Backend** (Colyseus + HTTP server) on `http://localhost:2567` (`BACKEND_PORT`, or `PORT`)
-- **Frontend** (Vite dev server) on `http://localhost:5173` (`FRONTEND_PORT`, or `VITE_PORT`)
+This starts (using `BACKEND_HOST`, `BACKEND_PORT`, `FRONTEND_HOST`, `FRONTEND_PORT` from root `.env` or your shell environment):
+- **Backend** (Colyseus + HTTP server) on `http://<BACKEND_HOST>:<BACKEND_PORT>` (default `0.0.0.0:2567`)
+- **Frontend** (Vite dev server) on `http://<FRONTEND_HOST>:<FRONTEND_PORT>` (default `0.0.0.0:5173`)
 
-You can also pass custom ports directly when running:
+You can pass custom IPs and ports directly via `.env` or command line:
 ```bash
-BACKEND_PORT=3001 FRONTEND_PORT=5180 npm run dev
+BACKEND_HOST=192.168.1.42 BACKEND_PORT=3001 FRONTEND_HOST=192.168.1.42 FRONTEND_PORT=5180 npm run dev
 ```
 
 ### Playing with Two Browser Tabs or Devices
@@ -55,12 +55,12 @@ BACKEND_PORT=3001 FRONTEND_PORT=5180 npm run dev
 > **Important:** `localhost` on a phone or second laptop always refers to *that device itself*, not your host computer.
 
 1. Find your host machine's LAN IP address (e.g. `192.168.1.42`).
-2. Start the server and Vite dev client with LAN access enabled (`vite` already passes `host: true`, and the server binds `0.0.0.0:2567`).
+2. Start the server and Vite dev client (by default both bind `0.0.0.0`, or set `BACKEND_HOST=192.168.1.42` / `BACKEND_PUBLIC_HOST=192.168.1.42` and `FRONTEND_HOST=192.168.1.42` in `.env`).
 3. On the second device / phone browser, open:
    ```text
    http://192.168.1.42:5173   # replace 5173 with your FRONTEND_PORT if customized
    ```
-   The client automatically routes WebSocket and HTTP API calls to `window.location.hostname:<BACKEND_PORT>` (default `2567`) in dev/preview mode. Alternatively, set `VITE_SERVER_URL=http://192.168.1.42:2567` and `VITE_WS_URL=ws://192.168.1.42:2567` in `.env` before building.
+   The client automatically routes WebSocket and HTTP API calls to `BACKEND_HOST` / `BACKEND_PUBLIC_HOST` (or `window.location.hostname` when `BACKEND_HOST=0.0.0.0`) on `<BACKEND_PORT>`. Alternatively, set `VITE_SERVER_URL=http://192.168.1.42:<BACKEND_PORT>` and `VITE_WS_URL=ws://192.168.1.42:<BACKEND_PORT>` in `.env` before building.
 
 ## Testing, Typechecking & Load Test
 

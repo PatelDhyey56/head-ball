@@ -40,8 +40,8 @@ describe('Multiplayer integration tests (Colyseus + Rapier 2D)', () => {
       tickRateHz: 60,
       snapshotRateHz: 20,
     });
-    httpBase = `http://127.0.0.1:${server.port}`;
-    wsBase = `ws://127.0.0.1:${server.port}`;
+    httpBase = `http://${server.connectHost}:${server.port}`;
+    wsBase = `ws://${server.connectHost}:${server.port}`;
   });
 
   afterAll(async () => {

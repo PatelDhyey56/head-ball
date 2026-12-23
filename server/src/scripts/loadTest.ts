@@ -20,8 +20,8 @@ async function runLoadTest(): Promise<void> {
     snapshotRateHz: 20,
   });
 
-  const httpBase = `http://127.0.0.1:${server.port}`;
-  const wsBase = `ws://127.0.0.1:${server.port}`;
+  const httpBase = `http://${server.connectHost}:${server.port}`;
+  const wsBase = `ws://${server.connectHost}:${server.port}`;
 
   const roomsToCleanup: Room[] = [];
   let totalSnapshots = 0;

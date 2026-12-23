@@ -17,6 +17,8 @@ export interface StartedServer {
   app: express.Express;
   httpServer: http.Server;
   gameServer: Server;
+  host: string;
+  connectHost: string;
   port: number;
   close: () => Promise<void>;
 }
@@ -136,9 +138,14 @@ export async function startHeadBallServer(
 
   const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
+  const actualHost = typeof addr === 'object' && addr && addr.address ? addr.address : config.host;
+  const connectHost =
+    actualHost === '0.0.0.0' || actualHost === '::' || actualHost === '::1'
+      ? process.env.BACKEND_PUBLIC_HOST || '127.0.0.1'
+      : actualHost;
 
   logger.info('Server', 'Head Ball backend server listening', {
-    backendHost: config.host,
+    backendHost: actualHost,
     backendPort: actualPort,
     tickRateHz: config.tickRateHz,
     snapshotRateHz: config.snapshotRateHz,
@@ -148,6 +155,8 @@ export async function startHeadBallServer(
     app,
     httpServer,
     gameServer,
+    host: actualHost,
+    connectHost,
     port: actualPort,
     close: async () => {
       await gameServer.gracefullyShutdown(false);

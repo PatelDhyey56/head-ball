@@ -69,19 +69,24 @@ function resolveEndpoints(): { httpUrl: string; wsUrl: string } {
   }
 
   const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
+  const envBackendHost = (import.meta.env.VITE_BACKEND_HOST || '').trim();
   const backendPort = import.meta.env.VITE_BACKEND_PORT || '2567';
   const devPort = import.meta.env.VITE_CLIENT_PORT || '5173';
   const previewPort = import.meta.env.VITE_PREVIEW_PORT || '4173';
 
-  // In HTTP dev/preview mode (when not served directly from backendPort), route to configured backendPort
+  // In HTTP dev/preview mode (when not served directly from backendPort), route to configured backend host/port
   if (
     protocol === 'http:' &&
     port !== backendPort &&
     (import.meta.env.DEV || port === devPort || port === previewPort)
   ) {
+    const targetHost =
+      envBackendHost && (!isLoopbackHost(envBackendHost) || pageIsLoopback)
+        ? envBackendHost
+        : hostname;
     return {
-      httpUrl: `${protocol}//${hostname}:${backendPort}`,
-      wsUrl: `${wsProto}//${hostname}:${backendPort}`,
+      httpUrl: `${protocol}//${targetHost}:${backendPort}`,
+      wsUrl: `${wsProto}//${targetHost}:${backendPort}`,
     };
   }
 
