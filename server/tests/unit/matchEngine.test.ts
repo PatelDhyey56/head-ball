@@ -235,6 +235,23 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     expect(tick1.events.some((e) => e.type === 'BALL_KICKED' && e.slot === 0)).toBe(true);
     expect(engine.getKickStats().kickAccepted).toBe(1);
 
+    // Even if a pre-reset or old viewTick is attached, live KICK/JUMP actions still execute
+    // immediately on the next tick and deduplicate cleanly across ACTION + INPUT packets
+    expect(
+      engine.acceptAction(
+        0,
+        { actionId: 502, type: 'JUMP_PRESS', clientTime: nowMs + 40, viewTick: 1 },
+        nowMs + 40
+      )
+    ).toBe(true);
+    engine.acceptInput(
+      0,
+      { seq: 4, move: 0, jump: true, kick: false, jumpActionId: 502, clientTime: nowMs + 40 },
+      nowMs + 40
+    );
+    const jumpTick = engine.stepTick(nowMs + 50);
+    expect(jumpTick.events.filter((e) => e.type === 'PLAYER_JUMPED' && e.slot === 0)).toHaveLength(1);
+
     engine.destroy();
   });
 

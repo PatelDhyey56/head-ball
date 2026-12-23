@@ -375,13 +375,16 @@ export class HeadBallScene extends Phaser.Scene {
           targetTick
         );
         if (stepOut.message) {
+          let jumpActionId: number | undefined;
+          let kickActionId: number | undefined;
+
           if (kickEdge) {
             this.nextActionId += 1;
+            kickActionId = this.nextActionId;
             this.bridge.transport.sendAction({
-              actionId: this.nextActionId,
+              actionId: kickActionId,
               type: 'KICK',
               clientTime: Math.round(nowPerf),
-              ...(targetTick !== undefined ? { clientTick: targetTick } : {}),
               ...(stepOut.message.viewTick !== undefined
                 ? { viewTick: stepOut.message.viewTick }
                 : {}),
@@ -389,15 +392,21 @@ export class HeadBallScene extends Phaser.Scene {
           }
           if (jumpEdge) {
             this.nextActionId += 1;
+            jumpActionId = this.nextActionId;
             this.bridge.transport.sendAction({
-              actionId: this.nextActionId,
+              actionId: jumpActionId,
               type: 'JUMP_PRESS',
               clientTime: Math.round(nowPerf),
-              ...(targetTick !== undefined ? { clientTick: targetTick } : {}),
             });
           }
-          // Send coalesced continuous state (move + held jump); discrete kicks travel via sendAction
-          this.bridge.transport.sendInput({ ...stepOut.message, kick: false });
+
+          // Send continuous state with deduplicated action IDs so live kicks/jumps execute immediately
+          // on the next server tick without stalling behind future targetTick estimates or UDP drops.
+          this.bridge.transport.sendInput({
+            ...stepOut.message,
+            ...(jumpActionId !== undefined ? { jumpActionId } : {}),
+            ...(kickActionId !== undefined ? { kickActionId } : {}),
+          });
         }
         if (stepOut.localKicked) triggeredLocalKick = true;
         if (stepOut.localJumped) triggeredLocalJump = true;

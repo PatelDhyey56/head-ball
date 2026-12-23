@@ -252,15 +252,28 @@ export class MatchEngine {
       ...(validated.viewTick !== undefined ? { viewTick: validated.viewTick } : {}),
     };
 
-    // Preserve rising-edge discrete transitions inside bursts unless match isn't active
-    if (this.phase === 'PLAYING') {
-      if (validated.jump && !entry.lastContinuousJump) {
-        entry.latchedJump = true;
+    // Preserve rising-edge discrete transitions inside bursts unless already processed via acceptAction
+    if (this.phase === 'PLAYING' && !this.pausedForDisconnect) {
+      const isJumpRising = validated.jump && !entry.lastContinuousJump;
+      if (isJumpRising || validated.jumpActionId !== undefined) {
+        if (
+          validated.jumpActionId === undefined ||
+          this.rememberActionId(entry, validated.jumpActionId)
+        ) {
+          entry.latchedJump = true;
+        }
       }
-      if (validated.kick && !entry.lastContinuousKick) {
-        entry.latchedKick = true;
-        if (validated.viewTick !== undefined) {
-          entry.latchedViewTick = validated.viewTick;
+
+      const isKickRising = validated.kick && !entry.lastContinuousKick;
+      if (isKickRising || validated.kickActionId !== undefined) {
+        if (
+          validated.kickActionId === undefined ||
+          this.rememberActionId(entry, validated.kickActionId)
+        ) {
+          entry.latchedKick = true;
+          if (validated.viewTick !== undefined) {
+            entry.latchedViewTick = validated.viewTick;
+          }
         }
       }
     }
@@ -271,7 +284,7 @@ export class MatchEngine {
 
   /**
    * Accepts an independently identifiable discrete player action (KICK or JUMP_PRESS),
-   * deduplicated by actionId and validated against action age and active phase bounds.
+   * deduplicated by actionId and validated against active phase bounds.
    */
   acceptAction(slot: PlayerSlot, rawAction: unknown, nowMs: number): boolean {
     const entry = this.slots[slot];
@@ -291,28 +304,17 @@ export class MatchEngine {
       return false;
     }
 
-    // Deduplicate action ID within bounded history
-    if (entry.seenActionSet.has(validated.actionId)) {
+    // Reject if explicit future clientTick scheduling is wildly out of bounds
+    if (
+      validated.clientTick !== undefined &&
+      (this.tick - validated.clientTick > this.maxActionAgeTicks ||
+        validated.clientTick - this.tick > MAX_INPUT_LEAD_TICKS)
+    ) {
       return false;
     }
 
-    // Validate age claim against server tick window when clientTick/viewTick is provided
-    const claimedTick = validated.clientTick ?? validated.viewTick;
-    if (claimedTick !== undefined) {
-      if (
-        claimedTick < this.lastResetTick ||
-        this.tick - claimedTick > this.maxActionAgeTicks ||
-        claimedTick - this.tick > MAX_INPUT_LEAD_TICKS
-      ) {
-        return false;
-      }
-    }
-
-    entry.seenActionSet.add(validated.actionId);
-    entry.seenActionOrder.push(validated.actionId);
-    if (entry.seenActionOrder.length > MAX_SEEN_ACTION_IDS) {
-      const oldestId = entry.seenActionOrder.shift()!;
-      entry.seenActionSet.delete(oldestId);
+    if (!this.rememberActionId(entry, validated.actionId)) {
+      return false;
     }
 
     entry.lastInputAtMs = nowMs;
@@ -330,6 +332,19 @@ export class MatchEngine {
     });
     if (entry.pendingActions.length > 16) {
       entry.pendingActions.shift();
+    }
+    return true;
+  }
+
+  private rememberActionId(entry: PlayerEngineSlot, actionId: number): boolean {
+    if (entry.seenActionSet.has(actionId)) {
+      return false;
+    }
+    entry.seenActionSet.add(actionId);
+    entry.seenActionOrder.push(actionId);
+    if (entry.seenActionOrder.length > MAX_SEEN_ACTION_IDS) {
+      const oldestId = entry.seenActionOrder.shift()!;
+      entry.seenActionSet.delete(oldestId);
     }
     return true;
   }

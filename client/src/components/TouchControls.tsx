@@ -197,7 +197,7 @@ export function TouchControls({ onChange, rotated = false }: TouchControlsProps)
     e.preventDefault();
     const other: ActionInput = current === 'jump' ? 'kick' : 'jump';
     const otherEl = other === 'jump' ? jumpBtnRef.current : kickBtnRef.current;
-    if (isInsideButtonCircle(otherEl, e.clientX, e.clientY, 4)) {
+    if (isInsideButtonCircle(otherEl, e.clientX, e.clientY, -6)) {
       actionPointersRef.current.set(e.pointerId, other);
       syncActions();
     }
@@ -223,7 +223,7 @@ export function TouchControls({ onChange, rotated = false }: TouchControlsProps)
       if (currentAction) {
         const other: ActionInput = currentAction === 'jump' ? 'kick' : 'jump';
         const otherEl = other === 'jump' ? jumpBtnRef.current : kickBtnRef.current;
-        if (isInsideButtonCircle(otherEl, e.clientX, e.clientY, 4)) {
+        if (isInsideButtonCircle(otherEl, e.clientX, e.clientY, -6)) {
           actionPointersRef.current.set(e.pointerId, other);
           syncActions();
         }

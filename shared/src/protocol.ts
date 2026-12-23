@@ -18,6 +18,8 @@ export interface PlayerInputMessage {
   clientTime: number;
   targetTick?: number;
   viewTick?: number;
+  jumpActionId?: number;
+  kickActionId?: number;
 }
 
 export interface PlayerActionMessage {

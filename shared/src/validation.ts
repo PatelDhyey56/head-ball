@@ -72,6 +72,24 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     viewTick = rawViewTick;
   }
 
+  const parseOptionalPositiveInt = (rawVal: unknown, max: number): number | undefined => {
+    if (rawVal === undefined) return undefined;
+    if (typeof rawVal !== 'number' || !Number.isInteger(rawVal) || rawVal < 1 || rawVal > max) {
+      return undefined;
+    }
+    return rawVal;
+  };
+
+  const jumpActionId = parseOptionalPositiveInt(candidate.jumpActionId, 100_000_000);
+  if (candidate.jumpActionId !== undefined && jumpActionId === undefined) {
+    return null;
+  }
+
+  const kickActionId = parseOptionalPositiveInt(candidate.kickActionId, 100_000_000);
+  if (candidate.kickActionId !== undefined && kickActionId === undefined) {
+    return null;
+  }
+
   return {
     seq,
     move: move as MoveDirection,
@@ -80,6 +98,8 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     clientTime,
     ...(targetTick !== undefined ? { targetTick } : {}),
     ...(viewTick !== undefined ? { viewTick } : {}),
+    ...(jumpActionId !== undefined ? { jumpActionId } : {}),
+    ...(kickActionId !== undefined ? { kickActionId } : {}),
   };
 }
 

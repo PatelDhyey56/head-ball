@@ -76,12 +76,18 @@ function interpolatePlayer(
     return b;
   }
 
+  const smoothKickAnimMs =
+    a.kickAnimMs > 0 && b.kickAnimMs > 0 && a.kickAnimMs >= b.kickAnimMs
+      ? lerp(a.kickAnimMs, b.kickAnimMs, t)
+      : b.kickAnimMs;
+
   return {
     ...b,
     x: lerp(a.x, b.x, t),
     y: lerp(a.y, b.y, t),
     vx: lerp(a.vx, b.vx, t),
     vy: lerp(a.vy, b.vy, t),
+    kickAnimMs: smoothKickAnimMs,
   };
 }
 
@@ -319,10 +325,10 @@ export class SnapshotBuffer {
   }
 
   private computeAdaptiveDelayMs(): number {
-    // Respect at least 1.25x snapshot interval; at <80ms RTT keep 45ms, at >100ms RTT scale headroom smoothly
-    const intervalFloor = Math.max(this.baseDelayMs, this.observedSnapshotIntervalMs * 1.25);
+    // Keep low/moderate ping snappy (<95ms RTT stays near base delay); scale buffer only at higher RTT or jitter
+    const intervalFloor = Math.max(this.baseDelayMs, this.observedSnapshotIntervalMs * 1.1);
     const highRttFloor =
-      this.networkRttMs >= 80 ? Math.min(45, (this.networkRttMs - 80) * 0.3) : 0;
+      this.networkRttMs >= 95 ? Math.min(45, (this.networkRttMs - 95) * 0.3) : 0;
     const jitterMargin = Math.max(this.arrivalJitterMs, this.networkJitterMs * 0.5) * 1.6;
     const adaptiveDelayMs = clamp(
       intervalFloor + highRttFloor + jitterMargin,
