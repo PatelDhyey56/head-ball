@@ -325,8 +325,13 @@ export class SnapshotBuffer {
   }
 
   private computeAdaptiveDelayMs(): number {
-    // Keep low/moderate ping snappy (<95ms RTT stays near base delay); scale buffer only at higher RTT or jitter
-    const intervalFloor = Math.max(this.baseDelayMs, this.observedSnapshotIntervalMs * 1.1);
+    // When running 60 Hz UDP snapshots (interval <= 22ms), use a tighter 28ms floor at low ping;
+    // at 30 Hz keep baseDelayMs (45ms) and scale headroom smoothly for high RTT or UDP jitter.
+    const effectiveBase =
+      this.observedSnapshotIntervalMs <= 22
+        ? Math.min(this.baseDelayMs, 28)
+        : this.baseDelayMs;
+    const intervalFloor = Math.max(effectiveBase, this.observedSnapshotIntervalMs * 1.15);
     const highRttFloor =
       this.networkRttMs >= 95 ? Math.min(45, (this.networkRttMs - 95) * 0.3) : 0;
     const jitterMargin = Math.max(this.arrivalJitterMs, this.networkJitterMs * 0.5) * 1.6;

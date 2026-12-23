@@ -10,6 +10,12 @@ export type MoveDirection = -1 | 0 | 1;
 
 export type PlayerActionType = 'KICK' | 'JUMP_PRESS';
 
+export interface RedundantInputAction {
+  actionId: number;
+  type: PlayerActionType;
+  viewTick?: number;
+}
+
 export interface PlayerInputMessage {
   seq: number;
   move: MoveDirection;
@@ -20,6 +26,7 @@ export interface PlayerInputMessage {
   viewTick?: number;
   jumpActionId?: number;
   kickActionId?: number;
+  recentActions?: RedundantInputAction[];
 }
 
 export interface PlayerActionMessage {

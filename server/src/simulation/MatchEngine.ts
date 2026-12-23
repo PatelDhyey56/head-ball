@@ -231,7 +231,41 @@ export class MatchEngine {
       return false;
     }
 
-    // Ignore stale or duplicate sequence numbers
+    // Extract redundant UDP discrete actions BEFORE rejecting out-of-order seq numbers so an
+    // earlier input arriving slightly after a newer packet still delivers its jump/kick cleanly
+    if (this.phase === 'PLAYING' && !this.pausedForDisconnect) {
+      if (validated.recentActions && validated.recentActions.length > 0) {
+        for (const rec of validated.recentActions) {
+          if (this.rememberActionId(entry, rec.actionId)) {
+            if (rec.type === 'JUMP_PRESS') {
+              entry.latchedJump = true;
+            } else if (rec.type === 'KICK') {
+              entry.latchedKick = true;
+              if (rec.viewTick !== undefined) {
+                entry.latchedViewTick = rec.viewTick;
+              }
+            }
+          }
+        }
+      }
+      if (
+        validated.jumpActionId !== undefined &&
+        this.rememberActionId(entry, validated.jumpActionId)
+      ) {
+        entry.latchedJump = true;
+      }
+      if (
+        validated.kickActionId !== undefined &&
+        this.rememberActionId(entry, validated.kickActionId)
+      ) {
+        entry.latchedKick = true;
+        if (validated.viewTick !== undefined) {
+          entry.latchedViewTick = validated.viewTick;
+        }
+      }
+    }
+
+    // Ignore stale or duplicate sequence numbers for continuous movement state
     if (validated.seq <= entry.lastAckSeq) {
       return false;
     }
@@ -252,28 +286,23 @@ export class MatchEngine {
       ...(validated.viewTick !== undefined ? { viewTick: validated.viewTick } : {}),
     };
 
-    // Preserve rising-edge discrete transitions inside bursts unless already processed via acceptAction
+    // Preserve rising-edge discrete transitions inside bursts unless already processed via actionId
     if (this.phase === 'PLAYING' && !this.pausedForDisconnect) {
-      const isJumpRising = validated.jump && !entry.lastContinuousJump;
-      if (isJumpRising || validated.jumpActionId !== undefined) {
-        if (
-          validated.jumpActionId === undefined ||
-          this.rememberActionId(entry, validated.jumpActionId)
-        ) {
-          entry.latchedJump = true;
-        }
+      if (
+        validated.jump &&
+        !entry.lastContinuousJump &&
+        validated.jumpActionId === undefined
+      ) {
+        entry.latchedJump = true;
       }
-
-      const isKickRising = validated.kick && !entry.lastContinuousKick;
-      if (isKickRising || validated.kickActionId !== undefined) {
-        if (
-          validated.kickActionId === undefined ||
-          this.rememberActionId(entry, validated.kickActionId)
-        ) {
-          entry.latchedKick = true;
-          if (validated.viewTick !== undefined) {
-            entry.latchedViewTick = validated.viewTick;
-          }
+      if (
+        validated.kick &&
+        !entry.lastContinuousKick &&
+        validated.kickActionId === undefined
+      ) {
+        entry.latchedKick = true;
+        if (validated.viewTick !== undefined) {
+          entry.latchedViewTick = validated.viewTick;
         }
       }
     }

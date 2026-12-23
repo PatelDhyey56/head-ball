@@ -102,6 +102,8 @@ export class RollbackPredictor {
   private pendingInputs: QueuedInput[] = [];
   private lastAckedJump = false;
   private lastAckedKick = false;
+  private lastRemoteMove: MoveDirection = 0;
+  private remoteStepHorizon = 0;
   private predictedTick = 0;
   private lastReconciliationError = 0;
   private lastBallCorrectionDistance = 0;
@@ -162,6 +164,8 @@ export class RollbackPredictor {
     this.pendingInputs = [];
     this.lastAckedJump = false;
     this.lastAckedKick = false;
+    this.lastRemoteMove = 0;
+    this.remoteStepHorizon = 0;
     this.lastReconciliationError = 0;
     this.lastBallCorrectionDistance = 0;
     this.lastReplayDepth = 0;
@@ -192,6 +196,8 @@ export class RollbackPredictor {
     }
 
     if (remoteSnap) {
+      this.lastRemoteMove = remoteSnap.move ?? 0;
+      this.remoteStepHorizon = 0;
       this.remoteState = {
         x: remoteSnap.x,
         y: remoteSnap.y,
@@ -205,6 +211,8 @@ export class RollbackPredictor {
         prevKickInput: false,
       };
     } else {
+      this.lastRemoteMove = 0;
+      this.remoteStepHorizon = 0;
       this.remoteState = createInitialKinematics(this.remoteSlot);
     }
 
@@ -251,12 +259,16 @@ export class RollbackPredictor {
     this.prevRemoteState = { ...this.remoteState };
     this.prevBallState = { ...this.ballState };
 
+    this.remoteStepHorizon += 1;
+    const boundedRemoteMove: MoveDirection =
+      this.remoteStepHorizon <= 3 ? this.lastRemoteMove : 0;
+
     if (this.physics) {
       const localCmd = { move: input.move, jump: input.jump, kick: input.kick };
-      // Per Section 4.2: do not predict remote opponent intent from old move inputs;
-      // opponent position is rendered from buffered snapshots instead.
+      // Bounded short-horizon inertia (<= 3 ticks) prevents freezing the opponent on frame 0
+      // while avoiding long-horizon stale input prediction.
       const remoteCmd: { move: MoveDirection; jump: boolean; kick: boolean } = {
-        move: 0,
+        move: boundedRemoteMove,
         jump: false,
         kick: false,
       };
@@ -276,7 +288,7 @@ export class RollbackPredictor {
 
       const remoteRes = stepPlayerKinematics(
         this.remoteState,
-        { move: 0, jump: false, kick: false },
+        { move: boundedRemoteMove, jump: false, kick: false },
         this.fixedDtSeconds,
         true
       );
@@ -321,10 +333,14 @@ export class RollbackPredictor {
       this.lastAckedKick = acked.message.kick;
     }
 
+    this.lastRemoteMove = remoteSnap?.move ?? 0;
+
     const replayQueue =
       this.pendingInputs.length > MAX_ROLLBACK_REPLAY_TICKS
         ? this.pendingInputs.slice(this.pendingInputs.length - MAX_ROLLBACK_REPLAY_TICKS)
         : this.pendingInputs;
+
+    this.remoteStepHorizon = Math.min(3, replayQueue.length);
 
     if (this.physics) {
       this.physics.restorePlayerFromSnapshot(
@@ -346,14 +362,15 @@ export class RollbackPredictor {
         snapshot.ball.passThroughSlot ?? null
       );
 
-      for (const queued of replayQueue) {
+      for (let i = 0; i < replayQueue.length; i++) {
+        const queued = replayQueue[i];
         const localCmd = {
           move: queued.message.move,
           jump: queued.message.jump,
           kick: queued.message.kick,
         };
         const remoteCmd: { move: MoveDirection; jump: boolean; kick: boolean } = {
-          move: 0,
+          move: i < 3 ? this.lastRemoteMove : 0,
           jump: false,
           kick: false,
         };
@@ -393,7 +410,8 @@ export class RollbackPredictor {
           }
         : createInitialKinematics(this.remoteSlot);
 
-      for (const queued of replayQueue) {
+      for (let i = 0; i < replayQueue.length; i++) {
+        const queued = replayQueue[i];
         nextLocal = stepPlayerKinematics(
           nextLocal,
           {
@@ -406,7 +424,7 @@ export class RollbackPredictor {
         ).state;
         nextRemote = stepPlayerKinematics(
           nextRemote,
-          { move: 0, jump: false, kick: false },
+          { move: i < 3 ? this.lastRemoteMove : 0, jump: false, kick: false },
           this.fixedDtSeconds,
           true
         ).state;
@@ -475,8 +493,8 @@ export class RollbackPredictor {
 
   decayVisualErrors(dtSeconds: number): void {
     const clampedDt = Math.max(0.001, Math.min(0.1, dtSeconds));
-    const playerFactor = Math.exp(-15 * clampedDt);
-    const ballFactor = Math.exp(-14 * clampedDt);
+    const playerFactor = Math.exp(-22 * clampedDt);
+    const ballFactor = Math.exp(-20 * clampedDt);
 
     this.localOffset.x *= playerFactor;
     this.localOffset.y *= playerFactor;

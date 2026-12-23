@@ -109,13 +109,13 @@ export function App() {
     practiceTransport.setHandlers(handlers);
   }, [onlineTransport, practiceTransport]);
 
-  // Measure RTT immediately on join and every 500ms while connected
+  // Measure RTT immediately on join and every 250ms while connected
   useEffect(() => {
     if (!sessionId) return;
     activeTransport.sendPing(performance.now());
     const interval = window.setInterval(() => {
       activeTransport.sendPing(performance.now());
-    }, 500);
+    }, 250);
     return () => window.clearInterval(interval);
   }, [sessionId, activeTransport]);
 

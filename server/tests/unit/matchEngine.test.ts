@@ -252,6 +252,32 @@ describe('Authoritative MatchEngine (Rapier 2D)', () => {
     const jumpTick = engine.stepTick(nowMs + 50);
     expect(jumpTick.events.filter((e) => e.type === 'PLAYER_JUMPED' && e.slot === 0)).toHaveLength(1);
 
+    // Simulate out-of-order UDP: seq=6 arrives first, then older seq=5 arrives carrying a redundant JUMP_PRESS(actionId=503)
+    for (let i = 0; i < 60; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    engine.acceptInput(0, { seq: 6, move: 1, jump: false, kick: false, clientTime: nowMs }, nowMs);
+    // Out-of-order seq=5 returns false for continuous move, yet extracts unseen redundant actionId=503!
+    expect(
+      engine.acceptInput(
+        0,
+        {
+          seq: 5,
+          move: -1,
+          jump: true,
+          kick: false,
+          recentActions: [{ actionId: 503, type: 'JUMP_PRESS' }],
+          clientTime: nowMs,
+        },
+        nowMs
+      )
+    ).toBe(false);
+    const oooTick = engine.stepTick(nowMs + 16.67);
+    expect(oooTick.events.some((e) => e.type === 'PLAYER_JUMPED' && e.slot === 0)).toBe(true);
+    // Stale move=-1 from seq=5 must NOT overwrite seq=6's move=1
+    expect(engine.physics.getPlayerState(0).vx).toBeGreaterThan(0);
+
     engine.destroy();
   });
 

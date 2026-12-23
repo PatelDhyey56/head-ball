@@ -67,11 +67,20 @@ export class ClockSync {
       const d = s - mean;
       sqDiffSum += d * d;
     }
+    const sustainedShift =
+      this.rttSamples.length >= 3 &&
+      Math.min(...this.rttSamples.slice(-3)) > this.minRttMs + 45;
+    if (sustainedShift) {
+      this.rttSamples = this.rttSamples.slice(-3);
+      windowMin = Math.min(...this.rttSamples);
+    }
     this.minRttMs = windowMin;
     this.rttVarianceMs = Math.round(Math.sqrt(sqDiffSum / this.rttSamples.length));
 
     const isOutlier =
-      this.rttSamples.length >= 4 && sampleRtt > this.minRttMs * 1.75 + 50;
+      !sustainedShift &&
+      this.rttSamples.length >= 4 &&
+      sampleRtt > this.minRttMs * 1.75 + 50;
 
     if (this.rttMs === 0) {
       this.rttMs = sampleRtt;

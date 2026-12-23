@@ -66,6 +66,7 @@ export class MatchRoom {
   private accumulatorMs = 0;
   private ticksSinceSnapshot = 0;
   private ticksPerSnapshot = 1;
+  private hasManualSnapshotConfig = false;
   private lastTickDurationMs = 0;
   private lastLoopLatenessMs = 0;
   private lastStepsPerIteration = 0;
@@ -312,6 +313,7 @@ export class MatchRoom {
             10,
             Math.min(this.config.tickRateHz, Math.round(msg.snapshotRateHz))
           );
+          this.hasManualSnapshotConfig = true;
           this.config.snapshotRateHz = nextSnapRate;
           this.ticksPerSnapshot = Math.max(1, Math.round(this.config.tickRateHz / nextSnapRate));
           this.broadcastControlState();
@@ -690,13 +692,15 @@ export class MatchRoom {
 
       if (stepsThisCycle > 0) {
         this.lastTickDurationMs = Number((performance.now() - tickStart).toFixed(3));
-        if (
-          !sentCriticalSnapshot &&
-          this.engine.phase !== 'WAITING' &&
-          this.ticksSinceSnapshot >= this.ticksPerSnapshot
-        ) {
-          this.ticksSinceSnapshot = 0;
-          this.broadcastSnapshot();
+        if (!sentCriticalSnapshot && this.engine.phase !== 'WAITING') {
+          if (this.ticksSinceSnapshot >= this.ticksPerSnapshot) {
+            this.ticksSinceSnapshot = 0;
+            this.broadcastSnapshot();
+          } else if (!this.hasManualSnapshotConfig) {
+            // Between WS fallback intervals, stream per-tick snapshots to active UDP players
+            // (zero TCP HOL blocking; halves rollback error and opponent buffer delay under packet loss).
+            this.broadcastUdpOnlySnapshot();
+          }
         }
       }
     }, pollIntervalMs);
@@ -740,6 +744,30 @@ export class MatchRoom {
   private broadcastSnapshot(): void {
     const snap = this.buildTelemetrySnapshot(performance.now());
     this.broadcastGameplayPacket({ type: 'SNAPSHOT', data: snap });
+  }
+
+  private broadcastUdpOnlySnapshot(): void {
+    let anyUdpPlayer = false;
+    for (const player of this.players.values()) {
+      if (
+        player.connected &&
+        (this.udpServer.isSessionBound(player.udpToken) ||
+          this.webrtcBridge.isChannelOpen(player.sessionId))
+      ) {
+        anyUdpPlayer = true;
+        break;
+      }
+    }
+    if (!anyUdpPlayer) return;
+
+    const snap = this.buildTelemetrySnapshot(performance.now());
+    const packet: UdpWirePacket = { type: 'SNAPSHOT', data: snap };
+    for (const player of this.players.values()) {
+      if (!player.connected) continue;
+      if (!this.udpServer.sendToSession(player.udpToken, packet)) {
+        this.webrtcBridge.sendPacket(player.sessionId, packet);
+      }
+    }
   }
 
   private broadcastGameplayPacket(packet: UdpWirePacket): void {

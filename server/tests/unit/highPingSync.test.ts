@@ -311,6 +311,17 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
     expect(clock.getMinRttMs()).toBe(140);
     expect(clock.getRttMs()).toBeLessThan(200);
 
+    // 3 consecutive sustained 240ms samples must shift minRtt cleanly instead of treating them as outliers
+    for (let i = 1; i <= 3; i++) {
+      const t1 = 5000 + i * 250;
+      clock.onPong(
+        { clientTime: t1, serverReceiveTime: t1 + 120, serverTime: t1 + 122, serverTick: 520 + i * 15 },
+        t1 + 242
+      );
+    }
+    expect(clock.getMinRttMs()).toBe(240);
+    expect(clock.getRttMs()).toBeGreaterThan(195);
+
     expect(classifyNetworkProfile({ rttMs: 28, jitterMs: 3, packetLossPct: 0 }).profile).toBe('STABLE');
     expect(classifyNetworkProfile({ rttMs: 165, jitterMs: 12, packetLossPct: 0 }).profile).toBe(
       'HIGH_LATENCY'

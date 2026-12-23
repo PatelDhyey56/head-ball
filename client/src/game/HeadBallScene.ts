@@ -25,6 +25,7 @@ import {
   type PlayerMeta,
   type PlayerSlot,
   type PongMessage,
+  type RedundantInputAction,
   type ServerEvent,
   type WorldSnapshot,
 } from '@headball/shared';
@@ -158,6 +159,7 @@ export class HeadBallScene extends Phaser.Scene {
   private nextActionId = 0;
   private prevStepJump = false;
   private prevStepKick = false;
+  private recentDiscreteActions: Array<{ action: RedundantInputAction; remainingSends: number }> = [];
   private snapshotReceivedCount = 0;
 
   private localSlot: PlayerSlot = 0;
@@ -246,6 +248,7 @@ export class HeadBallScene extends Phaser.Scene {
     this.lastLocalJumpPerfMs = -1000;
     this.prevStepJump = false;
     this.prevStepKick = false;
+    this.recentDiscreteActions = [];
     this.snapshotReceivedCount = 0;
     void ensureRapierInitialized().then(() => {
       if (this.scene && this.scene.key) {
@@ -381,13 +384,20 @@ export class HeadBallScene extends Phaser.Scene {
           if (kickEdge) {
             this.nextActionId += 1;
             kickActionId = this.nextActionId;
+            const viewTick = stepOut.message.viewTick;
             this.bridge.transport.sendAction({
               actionId: kickActionId,
               type: 'KICK',
               clientTime: Math.round(nowPerf),
-              ...(stepOut.message.viewTick !== undefined
-                ? { viewTick: stepOut.message.viewTick }
-                : {}),
+              ...(viewTick !== undefined ? { viewTick } : {}),
+            });
+            this.recentDiscreteActions.push({
+              action: {
+                actionId: kickActionId,
+                type: 'KICK',
+                ...(viewTick !== undefined ? { viewTick } : {}),
+              },
+              remainingSends: 3,
             });
           }
           if (jumpEdge) {
@@ -398,21 +408,42 @@ export class HeadBallScene extends Phaser.Scene {
               type: 'JUMP_PRESS',
               clientTime: Math.round(nowPerf),
             });
+            this.recentDiscreteActions.push({
+              action: { actionId: jumpActionId, type: 'JUMP_PRESS' },
+              remainingSends: 3,
+            });
           }
 
-          // Send continuous state with deduplicated action IDs so live kicks/jumps execute immediately
-          // on the next server tick without stalling behind future targetTick estimates or UDP drops.
+          if (this.recentDiscreteActions.length > 3) {
+            this.recentDiscreteActions = this.recentDiscreteActions.slice(-3);
+          }
+
+          const redundantActions =
+            this.recentDiscreteActions.length > 0
+              ? this.recentDiscreteActions.map((item) => item.action)
+              : undefined;
+
+          // Send continuous state + recent discrete actions so up to 2 consecutive dropped or
+          // out-of-order UDP packets still execute every kick/jump reliably at 0 extra latency.
           this.bridge.transport.sendInput({
             ...stepOut.message,
             ...(jumpActionId !== undefined ? { jumpActionId } : {}),
             ...(kickActionId !== undefined ? { kickActionId } : {}),
+            ...(redundantActions ? { recentActions: redundantActions } : {}),
           });
+
+          if (this.recentDiscreteActions.length > 0) {
+            this.recentDiscreteActions = this.recentDiscreteActions
+              .map((item) => ({ ...item, remainingSends: item.remainingSends - 1 }))
+              .filter((item) => item.remainingSends > 0);
+          }
         }
         if (stepOut.localKicked) triggeredLocalKick = true;
         if (stepOut.localJumped) triggeredLocalJump = true;
       } else {
         this.prevStepJump = false;
         this.prevStepKick = false;
+        this.recentDiscreteActions = [];
       }
     }
 

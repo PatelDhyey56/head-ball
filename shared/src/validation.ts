@@ -3,6 +3,7 @@ import type {
   PlayerActionMessage,
   PlayerActionType,
   PlayerInputMessage,
+  RedundantInputAction,
 } from './protocol.js';
 
 export function sanitizeNickname(raw: unknown): string {
@@ -90,6 +91,39 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     return null;
   }
 
+  let recentActions: RedundantInputAction[] | undefined;
+  if (candidate.recentActions !== undefined) {
+    if (!Array.isArray(candidate.recentActions) || candidate.recentActions.length > 4) {
+      return null;
+    }
+    const sanitizedActions: RedundantInputAction[] = [];
+    for (const item of candidate.recentActions) {
+      if (!item || typeof item !== 'object') return null;
+      const rec = item as Record<string, unknown>;
+      const recId = parseOptionalPositiveInt(rec.actionId, 100_000_000);
+      if (recId === undefined) return null;
+      if (rec.type !== 'KICK' && rec.type !== 'JUMP_PRESS') return null;
+      let recViewTick: number | undefined;
+      if (rec.viewTick !== undefined) {
+        if (
+          typeof rec.viewTick !== 'number' ||
+          !Number.isInteger(rec.viewTick) ||
+          rec.viewTick < 0 ||
+          rec.viewTick > 10_000_000
+        ) {
+          return null;
+        }
+        recViewTick = rec.viewTick;
+      }
+      sanitizedActions.push({
+        actionId: recId,
+        type: rec.type as PlayerActionType,
+        ...(recViewTick !== undefined ? { viewTick: recViewTick } : {}),
+      });
+    }
+    recentActions = sanitizedActions;
+  }
+
   return {
     seq,
     move: move as MoveDirection,
@@ -100,6 +134,7 @@ export function validatePlayerInput(raw: unknown): PlayerInputMessage | null {
     ...(viewTick !== undefined ? { viewTick } : {}),
     ...(jumpActionId !== undefined ? { jumpActionId } : {}),
     ...(kickActionId !== undefined ? { kickActionId } : {}),
+    ...(recentActions !== undefined ? { recentActions } : {}),
   };
 }
 
