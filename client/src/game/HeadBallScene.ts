@@ -175,6 +175,7 @@ export class HeadBallScene extends Phaser.Scene {
   private currentPhase: MatchPhase = 'WAITING';
   private pausedForDisconnect = false;
   private lastSnapshot: WorldSnapshot | null = null;
+  private pendingReconcileSnapshot: WorldSnapshot | null = null;
 
   private inputAccumulatorMs = 0;
   private lastDebugEmitMs = 0;
@@ -243,6 +244,7 @@ export class HeadBallScene extends Phaser.Scene {
     this.predictor.reset(this.localSlot);
     this.snapshotBuffer.reset();
     this.clockSync.reset();
+    this.pendingReconcileSnapshot = null;
     this.pendingEvents = [];
     this.lastLocalKickPerfMs = -1000;
     this.lastLocalJumpPerfMs = -1000;
@@ -347,6 +349,13 @@ export class HeadBallScene extends Phaser.Scene {
     const remoteSlot = getRemoteSlot(this.localSlot);
     const baseTargetTick = this.clockSync.estimateArrivalTick(nowPerf);
 
+    // Coalesce reconciliation to once per rendered frame to avoid burst Rapier WASM spikes
+    if (canControl && this.pendingReconcileSnapshot) {
+      const snapToReconcile = this.pendingReconcileSnapshot;
+      this.pendingReconcileSnapshot = null;
+      this.predictor.reconcile(snapToReconcile, false, this.lastRenderAlpha);
+    }
+
     // Fixed-step simulation input & full-world rollback prediction loop
     this.inputAccumulatorMs += clampedDelta;
     let steps = 0;
@@ -445,6 +454,10 @@ export class HeadBallScene extends Phaser.Scene {
         this.prevStepKick = false;
         this.recentDiscreteActions = [];
       }
+    }
+
+    if (steps >= 8 && this.inputAccumulatorMs >= this.fixedStepMs) {
+      this.inputAccumulatorMs = this.fixedStepMs * 0.99;
     }
 
     this.predictor.decayVisualErrors(dtSeconds);
@@ -672,10 +685,11 @@ export class HeadBallScene extends Phaser.Scene {
 
     const localPlayerSnap = snapshot.players[this.localSlot];
     if (localPlayerSnap) {
-      if (snapshot.phase !== 'PLAYING' || phaseReset) {
+      if (snapshot.phase !== 'PLAYING' || phaseReset || largeSnapshotGap) {
+        this.pendingReconcileSnapshot = null;
         this.predictor.reset(this.localSlot, snapshot);
       } else {
-        this.predictor.reconcile(snapshot, false, this.lastRenderAlpha);
+        this.pendingReconcileSnapshot = snapshot;
       }
     }
   }

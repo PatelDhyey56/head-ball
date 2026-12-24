@@ -63,6 +63,7 @@ export function App() {
   sessionIdRef.current = sessionId;
   const realtimeSinkRef = useRef<RealtimeSink | null>(null);
   const lastHudSigRef = useRef<string>('');
+  const lastHudRttAtRef = useRef<number>(0);
 
   // Pre-warm shared Rapier 2D WASM physics for zero-delay client rollback & practice mode
   useEffect(() => {
@@ -86,9 +87,16 @@ export function App() {
         realtimeSinkRef.current?.onEvent(event);
       },
       onPong: (pong) => {
-        const measured = Math.max(0, Math.round(performance.now() - pong.clientTime));
+        const now = performance.now();
+        const measured = Math.max(0, Math.round(now - pong.clientTime));
         realtimeSinkRef.current?.onPong(pong);
-        setHudRttMs((prev) => (prev !== measured ? measured : prev));
+        setHudRttMs((prev) => {
+          if (prev === null || Math.abs(prev - measured) >= 8 || now - lastHudRttAtRef.current >= 750) {
+            lastHudRttAtRef.current = now;
+            return measured;
+          }
+          return prev;
+        });
       },
       onError: (msg) => {
         setError(msg);

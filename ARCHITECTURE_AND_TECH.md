@@ -77,7 +77,7 @@ flowchart LR
 - **Rapier 2D** (`@dimforge/rapier2d-compat`) runs an isolated `RAPIER.World` instance per match on the server, in offline Practice Mode (`LocalPracticeTransport`), and inside client-side `RollbackPredictor` (freed cleanly on dispose/shutdown) so all three share **identical deterministic 2D physics**.
 - **Metric coordinate system (Y-down):** `16.0m × 9.0m` arena mapped at `PIXELS_PER_METER = 80` to a `1280 × 720` Phaser canvas. Using meters keeps Rapier's solver, restitution, damping, and CCD tolerances well-conditioned.
 - **Colliders & Rigid Bodies:**
-  - **Ball:** Dynamic rigid body with Continuous Collision Detection (`setCcdEnabled(true)`), `restitution = 0.8`, `linearDamping = 0.14`, `angularDamping = 0.32`, and a hard velocity cap (`BALL_MAX_SPEED = 24.0 m/s`).
+  - **Ball:** Dynamic rigid body with Continuous Collision Detection (`setCcdEnabled(true)`), `restitution = 0.76`, `linearDamping = 0.16`, `angularDamping = 0.32`, and a hard velocity cap (`BALL_MAX_SPEED = 20.4 m/s`).
   - **Players:** Dynamic rigid body with locked rotation (`lockRotations()`), `gravityScale = 0.0` (gravity is applied once inside `stepPlayerKinematics` to stay in lockstep with client prediction), and two colliders: an upper head circle (`PLAYER_RADIUS * 0.91`) and a lower body capsule. Zero friction (`friction = 0.0`) prevents players from sticking to walls or turf.
   - **Arena & Goals:** Ground, ceiling, upper walls above each crossbar, rounded crossbar circles (`CROSSBAR_RADIUS = 0.09m`), goal back nets, goal roofs, and **Rapier sensor colliders** (`setSensor(true)`) inside each goal mouth.
   - **Collision Groups:** 32-bit bitmasks (`COLLISION_GROUP_WORLD`, `COLLISION_GROUP_PLAYER`, `COLLISION_GROUP_BALL`, `COLLISION_GROUP_GOAL_SENSOR`) ensure goal sensors intersect only the ball while players and the ball collide properly with the arena and each other.
@@ -85,7 +85,7 @@ flowchart LR
 ### 2.5 React 19 + Vite + Responsive / QR Shell (`client/src/`)
 - **Vite** handles fast ESM development (`vite` on port `5173`, proxying `/api` and `/health` to the backend) and production bundling (`vite build`).
 - **React** renders the hero Home lobby (with feature highlights, `LegoRivalryPoster` SVG artwork, live `localStorage`-persisted nickname profile, separate **Practice Mode** vs **Public / Online 1v1** Host/Join sections, and Match/FPS settings), the Match Lobby (3-step setup bar, QR invite, left/right goal side cards with `READY` / `NOT READY` state, and in-match feature strip), `QrScannerModal` (`qrcode` generation + `jsqr` camera/image scanning + `?room=<CODE>` invite deep links), scoreboard HUD with `YOU` team badge and countdown control hint, countdown/goal/disconnect/end-match overlays, rotation-aware multi-touch controls (`TouchControls.tsx`), and the `F3` Debug Overlay.
-- **Zero-rerender real-time bridge (`RealtimeSink`):** `App.tsx` forwards `WorldSnapshot`, `ServerEvent`, and `RTT` samples directly to `HeadBallScene` via `realtimeSinkRef`, updating React HUD state only when phase, scores, pause state, or whole-second timer digits change (~1 Hz), while measuring live RTT via `PING`/`PONG` every `500 ms`.
+- **Zero-rerender real-time bridge (`RealtimeSink`):** `App.tsx` forwards `WorldSnapshot`, `ServerEvent`, and `RTT` samples directly to `HeadBallScene` via `realtimeSinkRef`, updating React HUD state only when phase, scores, pause state, or whole-second timer digits change (~1 Hz), while measuring live RTT via `PING`/`PONG` every `250 ms` (with throttled HUD pill updates so RTT jitter does not trigger frequent React re-renders).
 - **Small-screen horizontal mode:** On portrait screens `<= 768px` wide, `GameView` automatically activates a CSS-rotated horizontal layout (`force-landscape`) with safe-area inset support and an `Upright`/`Horiz` toggle.
 
 ### 2.6 Phaser 3 (`client/src/game/HeadBallScene.ts`)
@@ -115,8 +115,8 @@ Inside `MatchRoom.ts`, the server runs a monotonic-clock loop (`performance.now(
    - Records a bounded `stateHistory` ring (`MAX_STATE_HISTORY = 32` ticks) and supports `CLIENT_MESSAGES.RESYNC` for immediate full snapshot recovery.
    - Goals are checked only during `PLAYING` (`!goalAwardedThisRound`) when **both** the Rapier goal sensor intersects the ball **and** the entire ball has crossed the goal line (`ball.x + BALL_RADIUS <= PITCH_LEFT_X` or `ball.x - BALL_RADIUS >= PITCH_RIGHT_X`) below the crossbar.
    - Immediately transitions to `GOAL_PAUSE` (`2,000 ms`) so duplicate goals cannot occur, broadcasts `GOAL_SCORED`, and resets player/ball positions and `resetGeneration` after the pause.
-4. **Tick-Aligned Snapshot Broadcast (`DEFAULT_SNAPSHOT_RATE_HZ = 30`):**
-   - Runs in lockstep with the 60 Hz simulation ticks via `ticksPerSnapshot` (configurable via `SNAPSHOT_RATE_HZ` in `.env`), plus emits immediate snapshots on phase transitions (kickoff, goal, match end).
+4. **Tick-Aligned & UDP Snapshot Broadcast (`DEFAULT_SNAPSHOT_RATE_HZ = 30`):**
+   - Runs in lockstep with the 60 Hz simulation ticks via `ticksPerSnapshot` (configurable via `SNAPSHOT_RATE_HZ` in `.env` or runtime `CONFIG`), streams per-tick (60 Hz) UDP-only snapshots (`broadcastUdpOnlySnapshot`) to connected UDP/WebRTC peers when no manual snapshot override is active, and emits immediate snapshots on phase transitions (kickoff, goal, match end).
 
 ---
 
@@ -136,20 +136,21 @@ sequenceDiagram
     S-->>C: SNAPSHOT { tick, ackSeq: N, players, ball, phase, simTelemetry }
 
     Note over C: On Frame Render (PLAYING)
-    C->>C: RollbackPredictor reconciles local + ball (<= 32 replay ticks)
-    C->>C: SnapshotBuffer interpolates remote opponent from authoritative frames
+    C->>C: Coalesced RollbackPredictor.reconcile (once/frame, <= 48 ticks)
+    C->>C: SnapshotBuffer interpolates remote opponent monotonically
 ```
 
 - **NTP 4-Timestamp Clock Estimation & Network Profiles (`ClockSync.ts`, `telemetry.ts`):**
-  - `ClockSync` uses NTP-style 4-timestamp exchanges (`T1` client send, `T2` server recv, `T3` server send, `T4` client recv) polled every `500 ms` with outlier filtering to compute `RTT`, `minRttMs`, `jitterMs`, `rttVarianceMs`, `clockOffsetMs`, and `offsetConfidence`.
+  - `ClockSync` uses NTP-style 4-timestamp exchanges (`T1` client send, `T2` server recv, `T3` server send, `T4` client recv) polled every `250 ms` with outlier filtering to compute `RTT`, `minRttMs`, `jitterMs`, `rttVarianceMs`, `clockOffsetMs`, and `offsetConfidence`.
   - `classifyNetworkProfile()` classifies live connections (`STABLE`, `MODERATE_LATENCY`, `HIGH_LATENCY`, `UNSTABLE`, `SEVERE`) from RTT, jitter, missing intervals, and buffer underruns, dynamically tuning extrapolation ceilings without letting clients alter server physics.
-  - Fixed-step simulation catch-up supports up to `8` steps per render frame (`clampedDelta <= 120 ms`) so `15 FPS` clients maintain `1.0x` real-time speed while automatically shedding decorative trail/dust effects below `25 FPS`.
+  - Fixed-step simulation catch-up supports up to `8` steps per render frame (`clampedDelta <= 120 ms`, clamping leftover debt on 8-step catch-up frames) so `15 FPS` clients maintain `1.0x` real-time speed while automatically shedding decorative trail/dust effects below `25 FPS`.
 - **Hybrid Local/Ball Rollback + Buffered Remote Opponent Interpolation (`RollbackPredictor.ts`, `SnapshotBuffer.ts`):**
   - Runs the exact same `PhysicsWorld` (Rapier 2D WASM) locally at 60 Hz during `PLAYING` for **immediate local player movement and hybrid ball kick prediction** at frame 0, while **rendering the remote opponent from `SnapshotBuffer`** (interpolated between two authoritative snapshots with conservative extrapolation caps) so stale opponent `move` predictions never cause phantom collisions.
-  - On every incoming `WorldSnapshot`, restores world state to `snapshot.tick`, discards inputs `<= ackSeq`, fast-forwards up to `MAX_ROLLBACK_REPLAY_TICKS = 32` unacknowledged local inputs, smooths residual deltas via exponential `visualOffsets`, and snaps cleanly on goal/kickoff resets while tracking `ballCorrectionDistance` and `replayDepth`.
-  - Triggers local kick/jump audio & flash immediately on predicted local actions and suppresses duplicate server confirmations via `SoundSynthesizer.markEventHandled()`.
+  - `HeadBallScene.onSnapshot()` pushes into `SnapshotBuffer` immediately for accurate arrival timestamps and coalesces reconciliation to **at most once per rendered `update()` frame** (before the fixed-step simulation loop, using `lastRenderAlpha`), preventing burst Rapier WASM CPU spikes and mid-frame interpolation resets; `> 60`-tick gaps reset the predictor cleanly.
+  - During reconciliation, `RollbackPredictor` restores world state to `snapshot.tick`, discards inputs `<= ackSeq`, fast-forwards up to `MAX_ROLLBACK_REPLAY_TICKS = 48` unacknowledged local inputs while preserving the final `N-1 -> N` sub-tick trajectory for `renderAlpha` continuity, smooths residual deltas via exponential `visualOffsets` (decay rates `13` player / `12` ball, `4.8 m` ball snap threshold), and snaps cleanly on goal/kickoff resets while tracking `ballCorrectionDistance` and `replayDepth`.
+  - Triggers local kick/jump audio & flash immediately on predicted local actions, sends redundant recent discrete actions (`recentActions` up to 3 sends) with continuous `INPUT` packets for packet-loss resilience, and suppresses duplicate server confirmations via `SoundSynthesizer.markEventHandled()`.
 - **Interpolation & Extrapolation Telemetry (`SnapshotBuffer.ts`, `HeadBallScene.ts`):**
-  - `SnapshotBuffer` samples using an adaptive RTT-, snapshot-interval-, and jitter-aware buffer (`45–220 ms`), re-spacing timestamps cleanly after `>220 ms` stalls and applying conservative bounded extrapolation (`MAX_EXTRAPOLATION_MS = 150 ms` ceiling, `<= 95 ms` for players) while recording `underrunCount`, `missingIntervals`, and `maxExtrapCeilingHits`.
+  - `SnapshotBuffer` samples using an adaptive RTT-, snapshot-interval-, and jitter-aware buffer (`28–220 ms`, `45 ms` base at 30 Hz) with monotonic `targetRenderTime` progression and gradual downward delay slewing (so jitter spikes never rewind or skip frames), velocity- and `dtSeconds`-scaled discontinuity thresholds (preventing false rubber-banding on fast shots/jumps), clamped `>220 ms` post-stall re-spacing, and conservative bounded extrapolation (`MAX_EXTRAPOLATION_MS = 150 ms` ceiling, `<= 95 ms` for players) while recording `underrunCount`, `missingIntervals`, and `maxExtrapCeilingHits`.
   - Queues discrete gameplay events (`BALL_KICKED`, `PLAYER_JUMPED`, `GOAL_SCORED`) until `SnapshotBuffer`'s interpolated `renderTick` reaches `event.tick` when using the non-rollback path.
 - **Transport Adapter & Endpoint Resolution (`UdpTransportAdapter.ts`, `NetworkImpairment.ts`, `vite.config.ts`):**
   - All UI and game code talk only to the `GameTransport` interface (`TransportAdapter.ts`), keeping networking cleanly decoupled from UI/rendering.

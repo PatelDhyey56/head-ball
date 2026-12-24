@@ -412,4 +412,94 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
     rollback.destroy();
     engine.destroy();
   });
+
+  it('keeps SnapshotBuffer monotonic under sudden high-ping jitter spikes and does not rubber-band fast shots', () => {
+    const buffer = new SnapshotBuffer();
+    buffer.setTickRateHz(60);
+    buffer.setNetworkStats(60, 4);
+
+    // Ball moving fast at 18 m/s across 30 fps frames (0.60m per frame > old 0.35m false-positive threshold)
+    for (let i = 0; i < 8; i++) {
+      const tick = 100 + i * 2;
+      const t = 1000 + i * 33.33;
+      buffer.push(
+        makeSnapshot(tick, t, {
+          ball: {
+            x: 4.0 + 18.0 * (i * 0.03333),
+            y: 4.5,
+            vx: 18.0,
+            vy: 0,
+            angle: 0,
+            angularVelocity: 0,
+          },
+        }),
+        t
+      );
+    }
+
+    const s1 = buffer.sample(1160, 1 / 30);
+    const s2 = buffer.sample(1193.33, 1 / 30);
+    // Ball must progress cleanly (~0.60m per 33.3ms frame), not stall from false rubber-banding
+    expect(s2.ball.x - s1.ball.x).toBeGreaterThan(0.5);
+
+    // Sudden RTT/jitter spike widens adaptive delay; renderTick must remain monotonic (never rewind)
+    buffer.setNetworkStats(260, 55);
+    const s3 = buffer.sample(1210, 1 / 60);
+    expect(s3.renderTick).toBeGreaterThanOrEqual(s2.renderTick);
+  });
+
+  it('preserves sub-tick interpolation trajectory across RollbackPredictor reconciliation', async () => {
+    await ensureRapierInitialized();
+
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+
+    engine.physics.setBallState(6.0, 4.0, 12.0, 0);
+    const initialSnap = engine.buildSnapshot(nowMs);
+
+    const rollback = new RollbackPredictor(0);
+    rollback.setTickRateHz(60);
+    rollback.reset(0, initialSnap);
+
+    for (let i = 0; i < 10; i++) {
+      nowMs += 16.67;
+      rollback.stepLocalInput({ move: 1, jump: false, kick: false }, nowMs, true);
+    }
+
+    const beforeVis = rollback.getRenderState(0.5);
+
+    // Misprediction snapshot arrives while renderAlpha = 0.5
+    const correctedSnap: WorldSnapshot = {
+      ...initialSnap,
+      tick: initialSnap.tick + 1,
+      ball: { x: 6.1, y: 4.0, vx: 8.0, vy: 0, angle: 0, angularVelocity: 0 },
+      players: [
+        { ...initialSnap.players[0]!, ackSeq: 2 },
+        initialSnap.players[1],
+      ],
+    };
+
+    rollback.reconcile(correctedSnap, false, 0.5);
+    const atSameAlpha = rollback.getRenderState(0.5);
+    expect(Math.abs(atSameAlpha.ball.x - beforeVis.ball.x)).toBeLessThan(0.01);
+
+    // Advancing renderAlpha to 0.9 on a steps===0 frame continues moving smoothly instead of freezing
+    const atNextAlpha = rollback.getRenderState(0.9);
+    expect(atNextAlpha.ball.x).toBeGreaterThan(atSameAlpha.ball.x + 0.02);
+
+    rollback.destroy();
+    engine.destroy();
+  });
 });

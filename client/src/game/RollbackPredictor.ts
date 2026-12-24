@@ -455,6 +455,9 @@ export class RollbackPredictor {
     let replayedLocal: PlayerKinematicsState;
     let replayedRemote: PlayerKinematicsState;
     let replayedBall: BallSnapshot;
+    let prevReplayedLocal: PlayerKinematicsState;
+    let prevReplayedRemote: PlayerKinematicsState;
+    let prevReplayedBall: BallSnapshot;
 
     if (this.physics) {
       this.physics.restorePlayerFromSnapshot(
@@ -476,7 +479,16 @@ export class RollbackPredictor {
         snapshot.ball.passThroughSlot ?? null
       );
 
+      prevReplayedLocal = this.physics.getPlayerState(this.localSlot);
+      prevReplayedRemote = this.physics.getPlayerState(this.remoteSlot);
+      prevReplayedBall = this.physics.getBallState();
+
       for (let i = 0; i < replayQueue.length; i++) {
+        if (i === replayQueue.length - 1) {
+          prevReplayedLocal = this.physics.getPlayerState(this.localSlot);
+          prevReplayedRemote = this.physics.getPlayerState(this.remoteSlot);
+          prevReplayedBall = this.physics.getBallState();
+        }
         const queued = replayQueue[i];
         const localCmd = {
           move: queued.message.move,
@@ -532,7 +544,15 @@ export class RollbackPredictor {
           }
         : createInitialKinematics(this.remoteSlot);
 
+      prevReplayedLocal = { ...nextLocal };
+      prevReplayedRemote = { ...nextRemote };
+      prevReplayedBall = { ...snapshot.ball };
+
       for (let i = 0; i < replayQueue.length; i++) {
+        if (i === replayQueue.length - 1) {
+          prevReplayedLocal = { ...nextLocal };
+          prevReplayedRemote = { ...nextRemote };
+        }
         const queued = replayQueue[i];
         nextLocal = stepPlayerKinematics(
           nextLocal,
@@ -561,6 +581,8 @@ export class RollbackPredictor {
       replayedBall = { ...snapshot.ball };
     }
 
+    const alphaT = Math.max(0, Math.min(1, renderAlpha));
+
     // If our local player matched server state at ackSeq AND the replayed ball did not collide
     // with our player to alter our trajectory, preserve smooth local player state/animation.
     const preserveLocal =
@@ -572,17 +594,21 @@ export class RollbackPredictor {
       this.ignoredCorrections += 1;
     } else {
       this.localState = replayedLocal;
-      this.prevLocalState = { ...this.localState };
+      this.prevLocalState = prevReplayedLocal;
       this.lastReconciliationError = Math.hypot(
         this.localState.x - prevLocalRawX,
         this.localState.y - prevLocalRawY
       );
+      const targetLocalX =
+        this.prevLocalState.x + (this.localState.x - this.prevLocalState.x) * alphaT;
+      const targetLocalY =
+        this.prevLocalState.y + (this.localState.y - this.prevLocalState.y) * alphaT;
       applyVisualOffset(
         this.localOffset,
         prevLocalVisX,
         prevLocalVisY,
-        this.localState.x,
-        this.localState.y,
+        targetLocalX,
+        targetLocalY,
         RECONCILIATION_DEADZONE,
         RECONCILIATION_SNAP_THRESHOLD,
         snapImmediate
@@ -591,8 +617,8 @@ export class RollbackPredictor {
 
     this.remoteState = replayedRemote;
     this.ballState = replayedBall;
-    this.prevRemoteState = { ...this.remoteState };
-    this.prevBallState = { ...this.ballState };
+    this.prevRemoteState = prevReplayedRemote;
+    this.prevBallState = prevReplayedBall;
     this.predictedTick = snapshot.tick + replayQueue.length;
     this.lastReplayDepth = replayQueue.length;
     this.lastBallCorrectionDistance = Math.hypot(
@@ -601,12 +627,26 @@ export class RollbackPredictor {
     );
     this.lastWasResetCorrection = snapImmediate || this.lastBallCorrectionDistance > 3.5;
 
+    const targetRemoteX =
+      this.prevRemoteState.x + (this.remoteState.x - this.prevRemoteState.x) * alphaT;
+    const targetRemoteY =
+      this.prevRemoteState.y + (this.remoteState.y - this.prevRemoteState.y) * alphaT;
+    const targetBallX =
+      this.prevBallState.x + (this.ballState.x - this.prevBallState.x) * alphaT;
+    const targetBallY =
+      this.prevBallState.y + (this.ballState.y - this.prevBallState.y) * alphaT;
+    const ballAngleStep = Math.atan2(
+      Math.sin(this.ballState.angle - this.prevBallState.angle),
+      Math.cos(this.ballState.angle - this.prevBallState.angle)
+    );
+    const targetBallAngle = this.prevBallState.angle + ballAngleStep * alphaT;
+
     applyVisualOffset(
       this.remoteOffset,
       prevRemoteVisX,
       prevRemoteVisY,
-      this.remoteState.x,
-      this.remoteState.y,
+      targetRemoteX,
+      targetRemoteY,
       RECONCILIATION_DEADZONE,
       2.8,
       snapImmediate
@@ -615,10 +655,10 @@ export class RollbackPredictor {
       this.ballOffset,
       prevBallVisX,
       prevBallVisY,
-      this.ballState.x,
-      this.ballState.y,
+      targetBallX,
+      targetBallY,
       0.015,
-      3.5,
+      4.8,
       snapImmediate
     );
 
@@ -626,8 +666,8 @@ export class RollbackPredictor {
       this.ballAngleOffset = 0;
     } else {
       const angleDiff = Math.atan2(
-        Math.sin(prevBallVisAngle - this.ballState.angle),
-        Math.cos(prevBallVisAngle - this.ballState.angle)
+        Math.sin(prevBallVisAngle - targetBallAngle),
+        Math.cos(prevBallVisAngle - targetBallAngle)
       );
       this.ballAngleOffset = angleDiff;
     }
@@ -635,8 +675,8 @@ export class RollbackPredictor {
 
   decayVisualErrors(dtSeconds: number): void {
     const clampedDt = Math.max(0.001, Math.min(0.1, dtSeconds));
-    const playerFactor = Math.exp(-22 * clampedDt);
-    const ballFactor = Math.exp(-20 * clampedDt);
+    const playerFactor = Math.exp(-13 * clampedDt);
+    const ballFactor = Math.exp(-12 * clampedDt);
 
     this.localOffset.x *= playerFactor;
     this.localOffset.y *= playerFactor;

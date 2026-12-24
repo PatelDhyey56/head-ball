@@ -44,7 +44,7 @@ BACKEND_HOST=192.168.1.42 BACKEND_PORT=3001 FRONTEND_HOST=192.168.1.42 FRONTEND_
 
 - **Move:** `A` / `D` or `←` / `→`
 - **Jump:** `W` / `↑`
-- **Kick:** `Space`
+- **Kick:** `Space` / `K` / `J`
 - **Debug & Tuning Overlay (FPS, Tick Rate, Snapshot Rate, RTT, Interp Delay + Dev Network Impairment):** `F3` or **Debug** button
 - **Practice Mode (Offline vs AI Bot):** Choose **Messi #10** or **Ronaldo #7** and **Easy / Medium / Hard** bot difficulty right on the Home screen.
 - **Mobile & Tablet Touch Controls:** Ergonomic multi-touch D-pad (supports thumb sliding) + `JUMP` / `KICK` buttons (auto-enabled on touch devices and small portrait screens, or toggled via the **Touch** HUD button).

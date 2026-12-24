@@ -155,6 +155,8 @@ export class SnapshotBuffer {
   private lastExtrapDurationMs = 0;
   private maxExtrapCeilingHits = 0;
   private wasAtExtrapCeiling = false;
+  private lastSamplePerfMs = 0;
+  private lastTargetRenderTime = 0;
 
   // Smooths brief extrapolation-to-interpolation frame mismatches without affecting goal/kickoff teleports
   private lastSampledBall: { x: number; y: number } | null = null;
@@ -259,13 +261,22 @@ export class SnapshotBuffer {
       const stepMs = clamp(serverDelta > 0 ? serverDelta : this.observedSnapshotIntervalMs, 1, 350);
       const expectedPlayout = prev.playoutPerfMs + stepMs;
       const drift = nowPerfMs - expectedPlayout;
-      if (Math.abs(drift) > 220) {
-        // Re-space existing entries forward with the new anchor so a stall never leaves a 220ms+ slow-mo hole
-        const shift = nowPerfMs - expectedPlayout;
-        for (const entry of this.buffer) {
-          entry.playoutPerfMs += shift;
+      if (drift > 220) {
+        // Re-space existing entries forward after a stall without pushing buffer[0] past targetRenderTime
+        const maxSafeShift = Math.max(
+          0,
+          nowPerfMs - this.effectiveDelayMs - this.buffer[0].playoutPerfMs
+        );
+        const shift = Math.min(drift, maxSafeShift);
+        if (shift > 0) {
+          for (const entry of this.buffer) {
+            entry.playoutPerfMs += shift;
+          }
         }
-        playoutPerfMs = nowPerfMs;
+        playoutPerfMs = Math.max(prev.playoutPerfMs + stepMs, nowPerfMs);
+      } else if (drift < -220) {
+        // Avoid shifting buffered history backward into extrapolation
+        playoutPerfMs = Math.max(prev.playoutPerfMs + 1, nowPerfMs);
       } else {
         // Symmetric gentle tracking preserves jitter headroom after bursts
         const adjust = drift < 0 ? 0.1 : 0.08;
@@ -298,6 +309,8 @@ export class SnapshotBuffer {
     this.lastExtrapDurationMs = 0;
     this.maxExtrapCeilingHits = 0;
     this.wasAtExtrapCeiling = false;
+    this.lastSamplePerfMs = 0;
+    this.lastTargetRenderTime = 0;
     this.lastSampledBall = null;
     this.ballVisualOffset = { x: 0, y: 0 };
     this.lastSampledPlayers = [null, null];
@@ -324,7 +337,7 @@ export class SnapshotBuffer {
     return Math.max(0, Math.round(nowPerfMs - this.lastReceivedPerfMs));
   }
 
-  private computeAdaptiveDelayMs(): number {
+  private computeAdaptiveDelayMs(dtSeconds?: number): number {
     // When running 60 Hz UDP snapshots (interval <= 22ms), use a tighter 28ms floor at low ping;
     // at 30 Hz keep baseDelayMs (45ms) and scale headroom smoothly for high RTT or UDP jitter.
     const effectiveBase =
@@ -335,13 +348,20 @@ export class SnapshotBuffer {
     const highRttFloor =
       this.networkRttMs >= 95 ? Math.min(45, (this.networkRttMs - 95) * 0.3) : 0;
     const jitterMargin = Math.max(this.arrivalJitterMs, this.networkJitterMs * 0.5) * 1.6;
-    const adaptiveDelayMs = clamp(
+    const targetDelayMs = clamp(
       intervalFloor + highRttFloor + jitterMargin,
       intervalFloor,
       220
     );
-    this.effectiveDelayMs = adaptiveDelayMs;
-    return adaptiveDelayMs;
+
+    if (dtSeconds !== undefined && this.effectiveDelayMs > targetDelayMs) {
+      // Slew buffer delay down gradually so jitter recovery never skips frames forward
+      const maxDrop = Math.max(1, dtSeconds * 45);
+      this.effectiveDelayMs = Math.max(targetDelayMs, this.effectiveDelayMs - maxDrop);
+    } else {
+      this.effectiveDelayMs = targetDelayMs;
+    }
+    return this.effectiveDelayMs;
   }
 
   getRenderTick(nowPerfMs: number): number | undefined {
@@ -371,7 +391,7 @@ export class SnapshotBuffer {
   }
 
   sample(nowPerfMs: number, dtSeconds: number = 1 / 60): InterpolatedWorld {
-    const { world: raw, isExtrapolated } = this.sampleRaw(nowPerfMs);
+    const { world: raw, isExtrapolated } = this.sampleRaw(nowPerfMs, dtSeconds);
 
     // Detect transitions out of extrapolation or sudden post-drop frame jumps and smooth them cleanly
     const transitionFromExtrap = this.lastModeWasExtrap && !isExtrapolated;
@@ -384,7 +404,10 @@ export class SnapshotBuffer {
       this.wasAtExtrapCeiling = false;
     }
 
-    const decay = Math.exp(-14 * Math.max(0.001, Math.min(0.1, dtSeconds)));
+    const clampedDt = Math.max(0.001, Math.min(0.1, dtSeconds));
+    const decay = Math.exp(-13 * clampedDt);
+    const ballSpeed = Math.hypot(raw.ball.vx, raw.ball.vy);
+    const ballJumpThreshold = Math.max(BALL_MAX_SPEED, ballSpeed) * clampedDt * 1.45 + 0.14;
 
     // Ball smoothing
     if (this.lastSampledBall) {
@@ -397,7 +420,7 @@ export class SnapshotBuffer {
       if (rawJumpDist >= 3.5) {
         // Intentional goal/kickoff reset: snap immediately
         this.ballVisualOffset = { x: 0, y: 0 };
-      } else if (transitionFromExtrap || rawJumpDist > 0.35) {
+      } else if (transitionFromExtrap || rawJumpDist > ballJumpThreshold) {
         this.ballVisualOffset = {
           x: prevVisualX - raw.ball.x,
           y: prevVisualY - raw.ball.y,
@@ -430,10 +453,12 @@ export class SnapshotBuffer {
         const prevVisualX = prevP.x + offset.x;
         const prevVisualY = prevP.y + offset.y;
         const rawJumpDist = Math.hypot(p.x - prevP.x, p.y - prevP.y);
+        const playerSpeed = Math.hypot(p.vx, p.vy);
+        const playerJumpThreshold = Math.max(13.5, playerSpeed) * clampedDt * 1.45 + 0.12;
         if (rawJumpDist >= 3.0) {
           offset.x = 0;
           offset.y = 0;
-        } else if (transitionFromExtrap || rawJumpDist > 0.25) {
+        } else if (transitionFromExtrap || rawJumpDist > playerJumpThreshold) {
           offset.x = prevVisualX - p.x;
           offset.y = prevVisualY - p.y;
         } else {
@@ -463,7 +488,10 @@ export class SnapshotBuffer {
     };
   }
 
-  private sampleRaw(nowPerfMs: number): { world: InterpolatedWorld; isExtrapolated: boolean } {
+  private sampleRaw(
+    nowPerfMs: number,
+    dtSeconds: number = 1 / 60
+  ): { world: InterpolatedWorld; isExtrapolated: boolean } {
     if (this.buffer.length === 0) {
       return {
         isExtrapolated: false,
@@ -485,6 +513,8 @@ export class SnapshotBuffer {
 
     const latestEntry = this.buffer[this.buffer.length - 1];
     if (this.buffer.length === 1) {
+      this.lastSamplePerfMs = nowPerfMs;
+      this.lastTargetRenderTime = latestEntry.playoutPerfMs;
       return {
         isExtrapolated: false,
         world: {
@@ -496,8 +526,21 @@ export class SnapshotBuffer {
       };
     }
 
-    const adaptiveDelayMs = this.computeAdaptiveDelayMs();
-    const targetRenderTime = nowPerfMs - adaptiveDelayMs;
+    const adaptiveDelayMs = this.computeAdaptiveDelayMs(dtSeconds);
+    const rawTargetRenderTime = nowPerfMs - adaptiveDelayMs;
+    const dtSampleMs =
+      this.lastSamplePerfMs > 0 ? Math.max(0, nowPerfMs - this.lastSamplePerfMs) : 0;
+    this.lastSamplePerfMs = nowPerfMs;
+
+    let targetRenderTime = rawTargetRenderTime;
+    if (this.lastTargetRenderTime > 0 && rawTargetRenderTime < this.lastTargetRenderTime) {
+      // Avoid rewinding playback time when adaptive delay widens; advance slowly until buffer catches up
+      targetRenderTime = Math.min(
+        rawTargetRenderTime + 120,
+        this.lastTargetRenderTime + dtSampleMs * 0.35
+      );
+    }
+    this.lastTargetRenderTime = targetRenderTime;
 
     // Find bracketing snapshots around targetRenderTime using de-jittered playout timestamps
     for (let i = 0; i < this.buffer.length - 1; i++) {
