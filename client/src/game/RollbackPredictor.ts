@@ -1,4 +1,6 @@
 import {
+  BALL_MATCH_POS_THRESHOLD,
+  BALL_MATCH_VEL_THRESHOLD,
   BALL_SPAWN_X,
   BALL_SPAWN_Y,
   DEFAULT_TICK_RATE_HZ,
@@ -6,6 +8,9 @@ import {
   MAX_ROLLBACK_REPLAY_TICKS,
   PLAYER_SPAWN_X,
   PLAYER_SPAWN_Y,
+  PREDICTION_MATCH_POS_THRESHOLD,
+  PREDICTION_MATCH_VX_THRESHOLD,
+  PREDICTION_MATCH_VY_THRESHOLD,
   PhysicsWorld,
   RECONCILIATION_DEADZONE,
   RECONCILIATION_SNAP_THRESHOLD,
@@ -23,6 +28,50 @@ import {
 
 interface QueuedInput {
   message: PlayerInputMessage;
+}
+
+interface PredictionHistoryEntry {
+  seq: number;
+  localState: PlayerKinematicsState;
+  ballState: BallSnapshot;
+}
+
+function isLocalPlayerMatching(
+  serverPlayer: {
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    grounded: boolean;
+    facing: -1 | 1;
+  },
+  predicted: PlayerKinematicsState
+): boolean {
+  if (serverPlayer.facing !== predicted.facing) {
+    return false;
+  }
+  const posErr = Math.hypot(serverPlayer.x - predicted.x, serverPlayer.y - predicted.y);
+  if (posErr > PREDICTION_MATCH_POS_THRESHOLD) {
+    return false;
+  }
+  const vxErr = Math.abs(serverPlayer.vx - predicted.vx);
+  const vyErr = Math.abs(serverPlayer.vy - predicted.vy);
+  if (vxErr > PREDICTION_MATCH_VX_THRESHOLD || vyErr > PREDICTION_MATCH_VY_THRESHOLD) {
+    return false;
+  }
+  if (serverPlayer.grounded !== predicted.grounded && Math.abs(serverPlayer.y - predicted.y) > 0.14) {
+    return false;
+  }
+  return true;
+}
+
+function isBallMatching(serverBall: BallSnapshot, predictedBall: BallSnapshot): boolean {
+  const posErr = Math.hypot(serverBall.x - predictedBall.x, serverBall.y - predictedBall.y);
+  if (posErr > BALL_MATCH_POS_THRESHOLD) {
+    return false;
+  }
+  const velErr = Math.hypot(serverBall.vx - predictedBall.vx, serverBall.vy - predictedBall.vy);
+  return velErr <= BALL_MATCH_VEL_THRESHOLD;
 }
 
 export interface RollbackStepResult {
@@ -100,6 +149,7 @@ export class RollbackPredictor {
 
   private seq = 0;
   private pendingInputs: QueuedInput[] = [];
+  private predictionHistory = new Map<number, PredictionHistoryEntry>();
   private lastAckedJump = false;
   private lastAckedKick = false;
   private lastRemoteMove: MoveDirection = 0;
@@ -109,6 +159,7 @@ export class RollbackPredictor {
   private lastBallCorrectionDistance = 0;
   private lastReplayDepth = 0;
   private lastWasResetCorrection = false;
+  private ignoredCorrections = 0;
 
   private localState: PlayerKinematicsState;
   private remoteState: PlayerKinematicsState;
@@ -162,6 +213,7 @@ export class RollbackPredictor {
     this.localSlot = slot;
     this.remoteSlot = slot === 0 ? 1 : 0;
     this.pendingInputs = [];
+    this.predictionHistory.clear();
     this.lastAckedJump = false;
     this.lastAckedKick = false;
     this.lastRemoteMove = 0;
@@ -170,6 +222,7 @@ export class RollbackPredictor {
     this.lastBallCorrectionDistance = 0;
     this.lastReplayDepth = 0;
     this.lastWasResetCorrection = false;
+    this.ignoredCorrections = 0;
     this.localOffset = { x: 0, y: 0 };
     this.remoteOffset = { x: 0, y: 0 };
     this.ballOffset = { x: 0, y: 0 };
@@ -304,6 +357,17 @@ export class RollbackPredictor {
       this.pendingInputs.shift();
     }
 
+    this.predictionHistory.set(this.seq, {
+      seq: this.seq,
+      localState: { ...this.localState },
+      ballState: { ...this.ballState },
+    });
+    while (this.predictionHistory.size > MAX_INPUT_HISTORY) {
+      const oldestKey = this.predictionHistory.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.predictionHistory.delete(oldestKey);
+    }
+
     return { message, localJumped, localKicked };
   }
 
@@ -313,6 +377,60 @@ export class RollbackPredictor {
     const remoteSnap = snapshot.players[this.remoteSlot];
 
     this.initPhysics();
+
+    // Check incoming authoritative server state against saved local prediction at ackSeq
+    let matchedEntry: PredictionHistoryEntry | undefined;
+    let localMatched = false;
+    if (!snapImmediate && localSnap.ackSeq > 0) {
+      const directEntry = this.predictionHistory.get(localSnap.ackSeq);
+      if (directEntry && isLocalPlayerMatching(localSnap, directEntry.localState)) {
+        matchedEntry = directEntry;
+        localMatched = true;
+      } else {
+        // Handle discrete ACTION arriving 1 tick before INPUT seq incremented ackSeq
+        const nextEntry = this.predictionHistory.get(localSnap.ackSeq + 1);
+        const nextQueued = this.pendingInputs.find((q) => q.message.seq === localSnap.ackSeq + 1);
+        if (
+          nextEntry &&
+          nextQueued &&
+          (nextQueued.message.jump || nextQueued.message.kick) &&
+          isLocalPlayerMatching(localSnap, nextEntry.localState)
+        ) {
+          matchedEntry = nextEntry;
+          localMatched = true;
+        }
+      }
+    }
+
+    const ballMatched =
+      matchedEntry !== undefined && isBallMatching(snapshot.ball, matchedEntry.ballState);
+
+    while (this.pendingInputs.length > 0 && this.pendingInputs[0].message.seq <= localSnap.ackSeq) {
+      const acked = this.pendingInputs.shift()!;
+      this.lastAckedJump = acked.message.jump;
+      this.lastAckedKick = acked.message.kick;
+    }
+
+    for (const seqKey of this.predictionHistory.keys()) {
+      if (seqKey < localSnap.ackSeq) {
+        this.predictionHistory.delete(seqKey);
+      } else {
+        break;
+      }
+    }
+
+    this.lastRemoteMove = remoteSnap?.move ?? 0;
+
+    // Fast path: server state matches our local history -> ignore rollback/re-simulation completely
+    if (!snapImmediate && localMatched && ballMatched) {
+      this.predictedTick = snapshot.tick + this.pendingInputs.length;
+      this.lastReplayDepth = 0;
+      this.lastReconciliationError = 0;
+      this.lastBallCorrectionDistance = 0;
+      this.lastWasResetCorrection = false;
+      this.ignoredCorrections += 1;
+      return;
+    }
 
     const prevRendered = this.getRenderState(renderAlpha);
     const prevLocalRawX = this.localState.x;
@@ -327,20 +445,16 @@ export class RollbackPredictor {
     const prevBallVisY = prevRendered.ball.y;
     const prevBallVisAngle = prevRendered.ball.angle;
 
-    while (this.pendingInputs.length > 0 && this.pendingInputs[0].message.seq <= localSnap.ackSeq) {
-      const acked = this.pendingInputs.shift()!;
-      this.lastAckedJump = acked.message.jump;
-      this.lastAckedKick = acked.message.kick;
-    }
-
-    this.lastRemoteMove = remoteSnap?.move ?? 0;
-
     const replayQueue =
       this.pendingInputs.length > MAX_ROLLBACK_REPLAY_TICKS
         ? this.pendingInputs.slice(this.pendingInputs.length - MAX_ROLLBACK_REPLAY_TICKS)
         : this.pendingInputs;
 
     this.remoteStepHorizon = Math.min(3, replayQueue.length);
+
+    let replayedLocal: PlayerKinematicsState;
+    let replayedRemote: PlayerKinematicsState;
+    let replayedBall: BallSnapshot;
 
     if (this.physics) {
       this.physics.restorePlayerFromSnapshot(
@@ -377,11 +491,19 @@ export class RollbackPredictor {
         const inputs: [typeof localCmd, typeof remoteCmd] =
           this.localSlot === 0 ? [localCmd, remoteCmd] : [remoteCmd, localCmd];
         this.physics.step(inputs, false);
+
+        const hist = this.predictionHistory.get(queued.message.seq);
+        if (hist) {
+          hist.ballState = this.physics.getBallState();
+          if (!localMatched || snapImmediate) {
+            hist.localState = this.physics.getPlayerState(this.localSlot);
+          }
+        }
       }
 
-      this.localState = this.physics.getPlayerState(this.localSlot);
-      this.remoteState = this.physics.getPlayerState(this.remoteSlot);
-      this.ballState = this.physics.getBallState();
+      replayedLocal = this.physics.getPlayerState(this.localSlot);
+      replayedRemote = this.physics.getPlayerState(this.remoteSlot);
+      replayedBall = this.physics.getBallState();
     } else {
       let nextLocal: PlayerKinematicsState = {
         x: localSnap.x,
@@ -428,37 +550,57 @@ export class RollbackPredictor {
           this.fixedDtSeconds,
           true
         ).state;
+
+        const hist = this.predictionHistory.get(queued.message.seq);
+        if (hist && (!localMatched || snapImmediate)) {
+          hist.localState = { ...nextLocal };
+        }
       }
-      this.localState = nextLocal;
-      this.remoteState = nextRemote;
-      this.ballState = { ...snapshot.ball };
+      replayedLocal = nextLocal;
+      replayedRemote = nextRemote;
+      replayedBall = { ...snapshot.ball };
     }
 
-    this.prevLocalState = { ...this.localState };
+    // If our local player matched server state at ackSeq AND the replayed ball did not collide
+    // with our player to alter our trajectory, preserve smooth local player state/animation.
+    const preserveLocal =
+      !snapImmediate && localMatched && isLocalPlayerMatching(replayedLocal, this.localState);
+
+    if (preserveLocal) {
+      this.syncLocalPlayerIntoPhysics();
+      this.lastReconciliationError = 0;
+      this.ignoredCorrections += 1;
+    } else {
+      this.localState = replayedLocal;
+      this.prevLocalState = { ...this.localState };
+      this.lastReconciliationError = Math.hypot(
+        this.localState.x - prevLocalRawX,
+        this.localState.y - prevLocalRawY
+      );
+      applyVisualOffset(
+        this.localOffset,
+        prevLocalVisX,
+        prevLocalVisY,
+        this.localState.x,
+        this.localState.y,
+        RECONCILIATION_DEADZONE,
+        RECONCILIATION_SNAP_THRESHOLD,
+        snapImmediate
+      );
+    }
+
+    this.remoteState = replayedRemote;
+    this.ballState = replayedBall;
     this.prevRemoteState = { ...this.remoteState };
     this.prevBallState = { ...this.ballState };
     this.predictedTick = snapshot.tick + replayQueue.length;
     this.lastReplayDepth = replayQueue.length;
-    this.lastReconciliationError = Math.hypot(
-      this.localState.x - prevLocalRawX,
-      this.localState.y - prevLocalRawY
-    );
     this.lastBallCorrectionDistance = Math.hypot(
       this.ballState.x - prevBallRawX,
       this.ballState.y - prevBallRawY
     );
     this.lastWasResetCorrection = snapImmediate || this.lastBallCorrectionDistance > 3.5;
 
-    applyVisualOffset(
-      this.localOffset,
-      prevLocalVisX,
-      prevLocalVisY,
-      this.localState.x,
-      this.localState.y,
-      RECONCILIATION_DEADZONE,
-      RECONCILIATION_SNAP_THRESHOLD,
-      snapImmediate
-    );
     applyVisualOffset(
       this.remoteOffset,
       prevRemoteVisX,
@@ -562,6 +704,10 @@ export class RollbackPredictor {
     return this.pendingInputs.length;
   }
 
+  getIgnoredCorrections(): number {
+    return this.ignoredCorrections;
+  }
+
   destroy(): void {
     if (this.physics) {
       this.physics.destroy();
@@ -569,7 +715,7 @@ export class RollbackPredictor {
     }
   }
 
-  private syncIntoPhysics(): void {
+  private syncLocalPlayerIntoPhysics(): void {
     if (!this.physics) return;
     const snapLocal: PlayerSnapshot = {
       slot: this.localSlot,
@@ -585,6 +731,17 @@ export class RollbackPredictor {
       ackSeq: 0,
       connected: true,
     };
+    this.physics.restorePlayerFromSnapshot(
+      this.localSlot,
+      snapLocal,
+      this.localState.prevJumpInput,
+      this.localState.prevKickInput
+    );
+  }
+
+  private syncIntoPhysics(): void {
+    if (!this.physics) return;
+    this.syncLocalPlayerIntoPhysics();
     const snapRemote: PlayerSnapshot = {
       slot: this.remoteSlot,
       sessionId: '',
@@ -599,12 +756,6 @@ export class RollbackPredictor {
       ackSeq: 0,
       connected: true,
     };
-    this.physics.restorePlayerFromSnapshot(
-      this.localSlot,
-      snapLocal,
-      this.localState.prevJumpInput,
-      this.localState.prevKickInput
-    );
     this.physics.restorePlayerFromSnapshot(this.remoteSlot, snapRemote, false, false);
     this.physics.setBallState(
       this.ballState.x,

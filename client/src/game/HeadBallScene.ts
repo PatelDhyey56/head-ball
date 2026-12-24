@@ -685,11 +685,20 @@ export class HeadBallScene extends Phaser.Scene {
     const nowPerf = performance.now();
 
     // Avoid double-playing local kick/jump audio or flash already triggered by client prediction
-    if (event.type === 'BALL_KICKED' && event.slot === this.localSlot && nowPerf - this.lastLocalKickPerfMs < 450) {
+    const localDedupWindowMs = Math.max(450, this.currentRttMs + 250);
+    if (
+      event.type === 'BALL_KICKED' &&
+      event.slot === this.localSlot &&
+      nowPerf - this.lastLocalKickPerfMs < localDedupWindowMs
+    ) {
       this.bridge.sound.markEventHandled(event.id);
       return;
     }
-    if (event.type === 'PLAYER_JUMPED' && event.slot === this.localSlot && nowPerf - this.lastLocalJumpPerfMs < 450) {
+    if (
+      event.type === 'PLAYER_JUMPED' &&
+      event.slot === this.localSlot &&
+      nowPerf - this.lastLocalJumpPerfMs < localDedupWindowMs
+    ) {
       this.bridge.sound.markEventHandled(event.id);
       return;
     }

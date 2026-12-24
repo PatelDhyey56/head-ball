@@ -3,6 +3,9 @@ import {
   MAX_INPUT_HISTORY,
   PLAYER_SPAWN_X,
   PLAYER_SPAWN_Y,
+  PREDICTION_MATCH_POS_THRESHOLD,
+  PREDICTION_MATCH_VX_THRESHOLD,
+  PREDICTION_MATCH_VY_THRESHOLD,
   RECONCILIATION_DEADZONE,
   RECONCILIATION_SNAP_THRESHOLD,
   stepPlayerKinematics,
@@ -17,11 +20,39 @@ interface QueuedInput {
   message: PlayerInputMessage;
 }
 
+interface PredictionHistoryEntry {
+  seq: number;
+  state: PlayerKinematicsState;
+}
+
+function isLocalStateMatching(
+  serverPlayer: PlayerSnapshot,
+  predicted: PlayerKinematicsState
+): boolean {
+  if (serverPlayer.facing !== predicted.facing) {
+    return false;
+  }
+  const posErr = Math.hypot(serverPlayer.x - predicted.x, serverPlayer.y - predicted.y);
+  if (posErr > PREDICTION_MATCH_POS_THRESHOLD) {
+    return false;
+  }
+  const vxErr = Math.abs(serverPlayer.vx - predicted.vx);
+  const vyErr = Math.abs(serverPlayer.vy - predicted.vy);
+  if (vxErr > PREDICTION_MATCH_VX_THRESHOLD || vyErr > PREDICTION_MATCH_VY_THRESHOLD) {
+    return false;
+  }
+  if (serverPlayer.grounded !== predicted.grounded && Math.abs(serverPlayer.y - predicted.y) > 0.14) {
+    return false;
+  }
+  return true;
+}
+
 export class InputPredictor {
   private fixedDtSeconds = 1 / DEFAULT_TICK_RATE_HZ;
   private seq = 0;
   private state: PlayerKinematicsState;
   private pendingInputs: QueuedInput[] = [];
+  private predictionHistory: PredictionHistoryEntry[] = [];
   private lastAckedJump = false;
   private lastAckedKick = false;
   private visualOffsetX = 0;
@@ -55,6 +86,7 @@ export class InputPredictor {
 
   reset(slot: PlayerSlot, snapshotPlayer?: PlayerSnapshot | null): void {
     this.pendingInputs = [];
+    this.predictionHistory = [];
     this.visualOffsetX = 0;
     this.visualOffsetY = 0;
     this.lastReconciliationError = 0;
@@ -113,12 +145,21 @@ export class InputPredictor {
       this.pendingInputs.shift();
     }
 
+    this.predictionHistory.push({ seq: this.seq, state: { ...this.state } });
+    if (this.predictionHistory.length > MAX_INPUT_HISTORY) {
+      this.predictionHistory.shift();
+    }
+
     return message;
   }
 
   reconcile(serverPlayer: PlayerSnapshot, snapImmediate: boolean = false): void {
-    const prevX = this.state.x + this.visualOffsetX;
-    const prevY = this.state.y + this.visualOffsetY;
+    const matchedEntry =
+      !snapImmediate && serverPlayer.ackSeq > 0
+        ? this.predictionHistory.find((entry) => entry.seq === serverPlayer.ackSeq)
+        : undefined;
+    const localMatched =
+      matchedEntry !== undefined && isLocalStateMatching(serverPlayer, matchedEntry.state);
 
     // Track edge state of last acknowledged input so replayed inputs keep rising-edge parity
     while (this.pendingInputs.length > 0 && this.pendingInputs[0].message.seq <= serverPlayer.ackSeq) {
@@ -126,6 +167,17 @@ export class InputPredictor {
       this.lastAckedJump = acked.message.jump;
       this.lastAckedKick = acked.message.kick;
     }
+    while (this.predictionHistory.length > 0 && this.predictionHistory[0].seq < serverPlayer.ackSeq) {
+      this.predictionHistory.shift();
+    }
+
+    if (localMatched) {
+      this.lastReconciliationError = 0;
+      return;
+    }
+
+    const prevX = this.state.x + this.visualOffsetX;
+    const prevY = this.state.y + this.visualOffsetY;
 
     let reconciled: PlayerKinematicsState = {
       x: serverPlayer.x,
@@ -153,6 +205,10 @@ export class InputPredictor {
         true
       );
       reconciled = res.state;
+      const hist = this.predictionHistory.find((entry) => entry.seq === queued.message.seq);
+      if (hist) {
+        hist.state = { ...reconciled };
+      }
     }
 
     const error = Math.hypot(reconciled.x - this.state.x, reconciled.y - this.state.y);

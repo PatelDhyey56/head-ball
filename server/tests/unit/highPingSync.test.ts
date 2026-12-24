@@ -333,4 +333,83 @@ describe('High-ping client synchronization (ClockSync, SnapshotBuffer, InputPred
       'SEVERE'
     );
   });
+
+  it('ignores server correction on high-ping jumps when server state matches local prediction history, and reconciles on mismatch', async () => {
+    await ensureRapierInitialized();
+
+    const engine = new MatchEngine({
+      tickRateHz: 60,
+      matchDurationMs: 10_000,
+      countdownDurationMs: 50,
+      goalPauseDurationMs: 200,
+    });
+    let nowMs = 1000;
+    engine.assignPlayer(0, 'p0', nowMs);
+    engine.assignPlayer(1, 'p1', nowMs);
+    engine.startCountdown();
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+
+    const initialSnap = engine.buildSnapshot(nowMs);
+    const rollback = new RollbackPredictor(0);
+    rollback.setTickRateHz(60);
+    rollback.reset(0, initialSnap);
+
+    // High-ping client simulates 24 ticks (~400ms RTT) locally: move right + jump on tick 1
+    const clientInputs = [];
+    for (let i = 0; i < 24; i++) {
+      nowMs += 16.67;
+      const s = rollback.stepLocalInput(
+        { move: 1, jump: i === 0, kick: false },
+        nowMs,
+        true
+      );
+      clientInputs.push(s.message!);
+    }
+    const localMidAir = rollback.getRenderState();
+    expect(localMidAir.local.grounded).toBe(false);
+    expect(localMidAir.local.y).toBeLessThan(PLAYER_SPAWN_Y - 0.5);
+
+    // Server receives first 6 inputs and sends delayed snapshot back
+    for (let i = 0; i < 6; i++) {
+      engine.acceptInput(0, clientInputs[i], nowMs);
+      nowMs += 16.67;
+      engine.stepTick(nowMs);
+    }
+    const matchingServerSnap = engine.buildSnapshot(nowMs);
+
+    rollback.reconcile(matchingServerSnap, false);
+    expect(rollback.getIgnoredCorrections()).toBeGreaterThanOrEqual(1);
+    expect(rollback.getReplayDepth()).toBe(0);
+    expect(rollback.getReconciliationError()).toBe(0);
+    // Local jump animation stays completely uninterrupted at tick 24
+    expect(rollback.getRenderState().local.y).toBeCloseTo(localMidAir.local.y, 4);
+    expect(rollback.getRenderState().local.x).toBeCloseTo(localMidAir.local.x, 4);
+
+    // Now test mismatch: client is NOT at server's event point (e.g. opponent blocked/shifted player)
+    const mismatchSnap: WorldSnapshot = {
+      ...matchingServerSnap,
+      tick: matchingServerSnap.tick + 1,
+      players: [
+        {
+          ...matchingServerSnap.players[0]!,
+          x: matchingServerSnap.players[0]!.x - 1.0,
+          y: PLAYER_SPAWN_Y,
+          vx: 0,
+          vy: 0,
+          grounded: true,
+          ackSeq: clientInputs[6].seq,
+        },
+        matchingServerSnap.players[1],
+      ],
+    };
+    rollback.reconcile(mismatchSnap, false);
+    expect(rollback.getReplayDepth()).toBeGreaterThan(0);
+    expect(rollback.getReconciliationError()).toBeGreaterThan(0.5);
+
+    rollback.destroy();
+    engine.destroy();
+  });
 });
